@@ -181,14 +181,17 @@ async function prepare(id, input, { session, settings: lockedSettings } = {}) {
     if (payments.some(payment => payment.costDifferenceUsd) && targetView(lines) !== targetView(bill.lines)) throw fail('يوجد فرق تكلفة موزع من دفعة مرتبطة؛ ألغِ تسوية الفرق قبل تغيير جهة تحميل التكلفة');
     if (merged.currency !== bill.currency && (bill.paidBeforeCount || receipts.length || nettings.length)) throw fail('الفاتورة عليها سداد افتتاحي أو استرداد أو مقاصة؛ عالج التسوية المرتبطة قبل تغيير العملة');
   }
-  // A bill paid on the spot (owner 2026-11-17): a typing mistake in its amount or day is a mistake in
-  // its payment too, so the automatic payment is replaced by one at the corrected amount and day.
-  // Only when that payment alone settles the bill from a real cash box or bank, and the currency stays:
-  // a new invoice currency leaves the money actually paid as it was (the payment keeps its currency).
-  const auto = financial && historicalPayment === 'preserve' && !bill.isHistorical && payments.length === 1
+  // A bill paid on the spot: by default the money actually paid stays as it was (owner 2026-11-28:
+  // 500 yuan paid, the bill corrected to 600, 100 stay owed). Only when the person says the payment
+  // amount was a typing mistake too (paidOnSpot 'follow', the 2026-11-17 rule) is the automatic payment
+  // replaced by one at the corrected amount and day. That needs the payment alone to settle the bill
+  // from a real cash box or bank, in the same currency.
+  const paidOnSpot = input.paidOnSpot === 'follow' ? 'follow' : 'keep';
+  const spot = financial && historicalPayment === 'preserve' && !bill.isHistorical && payments.length === 1
     && merged.currency === bill.currency && payments[0].currency === bill.currency
     && idOf(payments[0].autoFromBillId) === idOf(bill._id) && !payments[0].isHistorical && !payments[0].fromAdvance
     && !payments[0].advanceUsd && !payments[0].costDifferenceUsd && !receipts.length && !nettings.length && !notes.length ? payments[0] : null;
+  const auto = paidOnSpot === 'follow' ? spot : null;
   const autoPayment = auto ? { _id: auto._id, number: auto.number, oldAmount: Number(auto.amount), newAmount: lines.reduce((sum, line) => sum + line.amount, 0),
     oldDay: auto.day, newDay: day, currency: merged.currency, fromAccountId: auto.fromAccountId, employeeId: auto.employeeId } : undefined;
   const reopening = historicalPayment === 'unpaid' ? await assumedPayment(bill, payments, receipts, notes, nettings, session) : null;
@@ -229,6 +232,8 @@ async function prepare(id, input, { session, settings: lockedSettings } = {}) {
       newOpen: autoPayment ? 0 : oldOpen + newUsd - bill.totalUsd + (reopening?.amount || 0) - (restoring?.amount || 0) - settlementAdjustmentUsd, costDelta: newUsd - bill.totalUsd, day,
       ...(autoPayment && { autoPayment: { number: autoPayment.number, oldAmount: autoPayment.oldAmount, newAmount: autoPayment.newAmount,
         oldDay: autoPayment.oldDay, newDay: autoPayment.newDay, currency: autoPayment.currency } }),
+      // Paid when it was entered: the page offers to keep that payment (default) or correct it too
+      ...(spot && { spotPayment: { number: spot.number, amount: Number(spot.amount), currency: spot.currency, day: spot.day } }), paidOnSpot,
       historicalPayment, removedSettlementUsd: reopening?.amount || 0, restoredSettlementUsd: restoring?.amount || 0, settlementAdjustmentUsd,
       remainingSettlementUsd: bill.totalUsd - oldOpen - (reopening?.amount || 0) + (restoring?.amount || 0) + settlementAdjustmentUsd,
       settlementCounterpart: settling ? settling.opening.name : reopening?.counterpart.name, settlementCorrectionDay,

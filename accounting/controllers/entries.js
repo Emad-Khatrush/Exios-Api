@@ -65,8 +65,10 @@ async function entryLinks(entry) {
   // A supplier payment can be cancelled from its entry, as from the payments list: not one paid
   // together with its bill (that one is cancelled with the bill)
   if (model === 'AccountingSupplierPayment' && id) {
-    const payment = await SupplierPayment.findById(id).select('number status autoFromBillId').lean();
+    const payment = await SupplierPayment.findById(id).select('number status autoFromBillId attachments').lean();
     if (payment?.status === 'posted' && !payment.autoFromBillId) source.cancel = { model, id, title: `الدفعة ${payment.number}` };
+    // Its receipts, shown and added on the entry page too (owner 2026-11-29)
+    if (payment) source.receipts = { model, id: String(id), files: payment.attachments || [], canAdd: payment.status === 'posted' };
   }
 
   const [orders, trips, vendors] = await Promise.all([
@@ -177,14 +179,8 @@ module.exports.addAttachments = handle(async (req, res) => {
   if (!isObjectId(req.params.id)) throw badRequest('القيد غير صالح');
   const entry = await JournalEntry.findById(req.params.id).select('attachments').lean();
   if (!entry) throw notFound('القيد غير موجود');
-  // Loaded here: the storage client reads its credentials when required
-  const { uploadToGoogleCloud } = require('../../utils/googleClould');
-  const files = [];
-  for (const file of req.files || []) {
-    const uploaded = await uploadToGoogleCloud(file, 'exios-admin-accounting');
-    files.push({ path: uploaded.publicUrl, filename: uploaded.filename, folder: uploaded.folder, bytes: uploaded.bytes, fileType: file.mimetype });
-  }
-  if (!files.length) throw badRequest('لا توجد ملفات');
+  if (!(req.files || []).length) throw badRequest('لا توجد ملفات');
+  const files = await require('../services/storedFiles').storeFiles(req.files);
   await runInTransaction(async (session) => {
     await JournalEntry.updateOne({ _id: entry._id }, { $push: { attachments: { $each: files } } }, { session });
     await logAudit({ req, action: 'entry.attach', model: 'AccountingJournalEntry', docId: entry._id, after: { files: files.map((f) => f.filename) } }, session);

@@ -16,6 +16,8 @@ const PERMISSION_GROUPS = [
       { key: 'delivery', label: 'تسليم الطرود للعملاء', hint: 'تسليم الطرود وإيقاف شحن طلبية' },
       // Not in any staff type below: given only to whoever the owner ticks it for (owner, 2026-11-17)
       { key: 'delivery_on_credit', label: 'التسليم مع دين متبقٍ (دفع جزئي)', hint: 'تسليم الطرود بخصم جزء من المحفظة وتسجيل الباقي دينًا على العميل' },
+      // Not in any staff type below: off until the owner ticks it for someone (owner, 2026-11-28)
+      { key: 'package_fees', label: 'متابعة رسوم الطرود', hint: 'تبويب «رسوم الطرود» في X-Tracking: رسوم النقل الداخلي والتخليص الجمركي، المدفوع منها وغير المدفوع' },
     ],
   },
   {

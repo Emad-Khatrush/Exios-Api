@@ -16,7 +16,16 @@ const proportional = (bill, usd) => Number(bill.total) * usd / bill.totalUsd;
 // for a payment saved before amounts were kept, read from a payment of that one bill alone
 function paidNative(payment, allocation, bill, decimals) {
   if (Number.isFinite(allocation.amount)) return allocation.amount;
-  if ((payment.allocations || []).length !== 1 || payment.currency !== bill.currency) return null;
+  if (payment.currency !== bill.currency) return null;
+  // An older payment in the bill's currency over several bills kept no amount per bill (owner
+  // 2026-11-28: 2,500 ¥ over two bills; 1,500 of it read back as 1,500.02 left 99.98 instead of
+  // 100). Its dollar cents give the amount within half a cent: a whole amount that close is the
+  // amount paid, the rest is only the cents' rounding.
+  if ((payment.allocations || []).length !== 1) {
+    const derived = proportional(bill, allocation.amountUsd);
+    const whole = Math.round(derived);
+    return whole > 0 && Math.abs(derived - whole) <= slackOf(bill, decimals) ? whole : null;
+  }
   const amount = payment.fromAdvance ? (payment.advancePaymentId ? payment.advanceAmount : null) : (payment.advanceUsd ? null : payment.amount);
   if (!Number.isFinite(amount)) return null;
   return Math.abs(amount - proportional(bill, allocation.amountUsd)) <= slackOf(bill, decimals) ? amount : null;
@@ -48,4 +57,4 @@ async function nativeOpenMap(bills, openUsd, session) {
   return result;
 }
 
-module.exports = { nativeOpenMap, slackOf, proportional };
+module.exports = { nativeOpenMap, slackOf, proportional, paidNative };

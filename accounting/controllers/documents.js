@@ -267,7 +267,8 @@ module.exports.getBill = handle(async (req, res) => {
   const bill = await docs.SupplierBill.findById(req.params.id).populate('vendorId', 'name type').populate('createdBy', 'firstName lastName').lean();
   if (!bill) throw notFound('الفاتورة غير موجودة');
   const [payments, creditNotes, entries] = await Promise.all([
-    docs.SupplierPayment.find({ 'allocations.billId': bill._id }).select('number day status allocations amount currency').lean(),
+    // entryId: the bill page links each payment to its entry (owner 2026-11-28); its receipts beside it
+    docs.SupplierPayment.find({ 'allocations.billId': bill._id }).select('number day status allocations amount currency entryId attachments fromAdvance advancePaymentId advanceAmount advanceUsd').lean(),
     docs.SupplierBill.find({ originalBillId: bill._id }).select('number day status totalUsd').lean(),
     JournalEntry.find({ 'source.model': 'AccountingSupplierBill', 'source.id': bill._id }).select('number day status reversalOf').lean(),
   ]);
@@ -283,7 +284,20 @@ module.exports.getBill = handle(async (req, res) => {
     : settings?.migrationGuardDay && bill.day <= settings.migrationGuardDay ? 'الفاتورة ضمن فترة الترحيل قيد المراجعة' : '';
   // A historical payment marked unpaid by mistake can be put back from the edit screen
   const restorableHistoricalPayment = await require('../services/billFinancialEdit').restorableHistoricalPayment(bill);
-  res.json({ bill, payments, creditNotes, entries, open, paymentStatus: open === null ? null : paymentStatusOf(bill, open), trips, orders, editLock, restorableHistoricalPayment });
+  // In the bill's own currency (owner 2026-11-28): what is left and what was paid (1,500 ¥ of 1,600,
+  // 100 left), and what each payment paid on this bill, as the payment page counts them
+  const native = require('../services/billNativeOpen');
+  const openNative = open !== null && bill.currency !== 'USD' && bill.totalUsd > 0
+    ? (await native.nativeOpenMap([bill], new Map([[String(bill._id), open]]))).get(String(bill._id)) : null;
+  const { currencies } = await getConfig();
+  const decimals = currencies.get(bill.currency)?.decimals ?? 2;
+  for (const payment of payments) {
+    const shares = (payment.allocations || []).filter((a) => String(a.billId) === String(bill._id));
+    const values = shares.map((a) => native.paidNative(payment, a, bill, decimals));
+    payment.shareNative = bill.currency !== 'USD' && values.length && values.every((v) => v !== null) ? values.reduce((s, v) => s + v, 0) : null;
+  }
+  res.json({ bill, payments, creditNotes, entries, open, openNative, paidNative: openNative === null || openNative === undefined ? null : Math.round((Number(bill.total) - openNative) * 100) / 100,
+    paymentStatus: open === null ? null : paymentStatusOf(bill, open), trips, orders, editLock, restorableHistoricalPayment });
 });
 
 module.exports.createBill = handle(async (req, res) => {
@@ -366,20 +380,38 @@ module.exports.cancel = handle(async (req, res) => {
   res.json(doc);
 });
 
+// One attachment taken off a document (owner 2026-11-28: a wrong receipt on a supplier payment).
+// Found by its filename (a uuid), or its link for older files. Only while the document is not
+// canceled, by whoever may manage that kind of document (the route's permission). The file itself
+// stays in storage; the audit log keeps its link.
+module.exports.removeAttachment = handle(async (req, res) => {
+  const { model, id } = req.params;
+  if (!CANCELABLE_MODELS.includes(model)) throw badRequest('نوع مستند غير معروف');
+  const filename = String(req.body?.filename || '').trim();
+  const path = String(req.body?.path || '').trim();
+  if (!filename && !path) throw badRequest('اختر الملف المراد حذفه');
+  const Model = mongoose.model(model);
+  const doc = await Model.findById(id).lean();
+  if (!doc) throw notFound('المستند غير موجود');
+  if (doc.status === 'canceled') throw badRequest('المستند ملغى؛ مرفقاته تبقى كما هي');
+  const file = (doc.attachments || []).find((f) => (filename && f.filename === filename) || (!filename && path && f.path === path));
+  if (!file) throw notFound('الملف غير موجود على هذا المستند');
+  await inTx(async (session) => {
+    await Model.updateOne({ _id: doc._id }, { $pull: { attachments: file.filename ? { filename: file.filename } : { path: file.path } } }, { session });
+    await logAudit({ req, action: 'document.detach', model, docId: doc._id, before: { file } }, session);
+  });
+  const attachments = (doc.attachments || []).filter((f) => f !== file);
+  res.json({ attachments });
+});
+
 module.exports.addAttachments = handle(async (req, res) => {
   const { model, id } = req.params;
   if (!CANCELABLE_MODELS.includes(model)) throw badRequest('نوع مستند غير معروف');
   const Model = mongoose.model(model);
   const doc = await Model.findById(id);
   if (!doc) throw notFound('المستند غير موجود');
-  // Loaded here: the storage client reads its credentials when required
-  const { uploadToGoogleCloud } = require('../../utils/googleClould');
-  const files = [];
-  for (const file of req.files || []) {
-    const uploaded = await uploadToGoogleCloud(file, 'exios-admin-accounting');
-    files.push({ path: uploaded.publicUrl, filename: uploaded.filename, folder: uploaded.folder, bytes: uploaded.bytes, fileType: file.mimetype });
-  }
-  if (!files.length) throw badRequest('لا توجد ملفات');
+  if (!(req.files || []).length) throw badRequest('لا توجد ملفات');
+  const files = await require('../services/storedFiles').storeFiles(req.files);
   await inTx(async (session) => {
     await Model.updateOne({ _id: doc._id }, { $push: { attachments: { $each: files } } }, { session });
     await logAudit({ req, action: 'document.attach', model, docId: doc._id, after: { files: files.map((f) => f.filename) } }, session);

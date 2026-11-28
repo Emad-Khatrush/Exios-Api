@@ -967,12 +967,25 @@ module.exports.updateOrder = async (req, res, next) => {
       // All staff can edit before delivery; delivered packages are immutable.
       if (body.paymentList !== undefined && !Array.isArray(body.paymentList)) throw new ErrorHandler(400, 'Packages must be a list');
       if (Array.isArray(body.paymentList)) {
+        // Only an admin ticks or unticks «Received» by hand (owner 2026-11-28)
+        const receivedByAdmin = !!req.user?.roles?.isAdmin;
         try {
-          await guardMeasures(oldOrder, body.paymentList, req.user);
-          keepDeliveryState(oldOrder, body.paymentList);
+          await guardMeasures(oldOrder, body.paymentList, req.user, { receivedByAdmin });
+          keepDeliveryState(oldOrder, body.paymentList, { receivedByAdmin });
           await normalizePackages(body.paymentList);
         } catch (error) {
           throw new ErrorHandler(error.statusCode || 400, error.message);
+        }
+        if (receivedByAdmin) {
+          const unticked = body.paymentList.filter((pkg) => pkg?._id && !pkg.status?.received
+            && (oldOrder.paymentList || []).some((old) => String(old._id) === String(pkg._id) && old.status?.received));
+          for (const pkg of unticked) {
+            // A package handed over with a delivery invoice comes back only by cancelling that
+            // invoice, so its payments go back to the wallet with it
+            const invoice = await Invoices.findOne({ isCanceled: { $ne: true }, list: { $elemMatch: { packageId: { $in: [String(pkg._id), new ObjectId(String(pkg._id))] }, canceledAt: { $exists: false } } } }).select('referenceId').session(session).lean();
+            if (invoice) throw new ErrorHandler(400, `الطرد ${pkg.deliveredPackages?.trackingNumber || ''} مُسلَّم بفاتورة التسليم #0${invoice.referenceId}: ألغِ الفاتورة من صفحة الفواتير (Invoices) حتى ترجع الدفعة للمحفظة.`);
+            if (pkg.deliveredPackages?.deliveredInfo) delete pkg.deliveredPackages.deliveredInfo;
+          }
         }
       }
 
@@ -1923,11 +1936,14 @@ module.exports.markPackagesAsDelivered = async (req, res, next) => {
     const allowPartial = req.body.allowPartial === true;
     const partialDelivery = require('../utils/partialDelivery');
     const feeMode = allowPartial || req.body.feeMode === 'usd' ? 'usd' : 'separate';
+    // An earlier day an admin chose (null = now): the deduction, payments, invoice and debt carry it
+    const at = await require('../utils/helperApi').deliveryMoment(req.user, req.body.deliveredAt);
+    if (at) req.deliveryAt = at;
     const { invoice } = await require('../accounting/services/transaction').runInTransaction(async (session) => {
       // The points first, in this transaction: the packages are then priced net of them, and the
       // payment is checked against what is left. Any failure below gives the points back.
       await redeemDeliveryPoints(id, req.body.selectedPackages, points, { session, req });
-      const { packages, totalCost, feesLYD, totalFeeLYD } = await loadDeliverablePackages(id, req.body.selectedPackages, { feeMode, session });
+      const { packages, totalCost, feesLYD, totalFeeLYD } = await loadDeliverablePackages(id, req.body.selectedPackages, { feeMode, session, payFees: req.body.payFees !== false, feeRate: req.body.feeRate });
       // Nothing paid is right only for packages that cost nothing (free shipping with a purchase)
       if (!allowPartial && !paymentAmounts.amountUSD && !paymentAmounts.amountLYD && totalCost > 0) {
         throw new ErrorHandler(400, 'Payment amount cannot be zero');
@@ -1935,26 +1951,26 @@ module.exports.markPackagesAsDelivered = async (req, res, next) => {
 
       const walletMap = await getUserWalletMap(id, session);
       const payment = allowPartial
-        ? await partialDelivery.prepare({ ...req.body.payment, ...paymentAmounts }, totalCost, walletMap, req.user, session)
+        ? await partialDelivery.prepare({ ...req.body.payment, ...paymentAmounts }, totalCost, walletMap, req.user, session, at)
         : withCalculatedRate(paymentAmounts, totalCost);
       if (!allowPartial) checkSufficientFunds(walletMap, payment, totalCost, totalFeeLYD);
 
       // The transaction claims packages before any deduction. If any later write fails, both the
       // claim and every wallet, payment, debt, invoice, warehouse and outbox change roll back.
-      await claimPackagesForDelivery(id, packages, session);
+      await claimPackagesForDelivery(id, packages, session, at);
       let invoice;
       if (allowPartial) {
-        invoice = await partialDelivery.deliver({ req, res, next, customerId: id, packages, totalCost, payment, session });
+        invoice = await partialDelivery.deliver({ req, res, next, customerId: id, packages, totalCost, payment, session, at });
       } else {
         const settings = await require('../accounting/services/periodLock').lockPeriod(session);
         if (settings?.liveEnabled) {
           const affected = await Orders.find({ orderId: { $in: packages.map(pkg => pkg.orderId) } }).select('_id').session(session);
-          for (const order of affected) await require('../accounting/services/claims/sync').syncOrder(order._id, { session, user: req.user, date: new Date() });
+          for (const order of affected) await require('../accounting/services/claims/sync').syncOrder(order._id, { session, user: req.user, date: at || new Date() });
         }
         await processPackagesPayment(req, res, next, id, packages, payment, { session });
         await payFeesLYD(req, res, next, id, feesLYD, session);
-        await updateOrderStatuses(packages, session);
-        invoice = await createInvoice(req.user, id, packages, { ...payment, amountLYD: roundFee(Number(payment.amountLYD || 0) + totalFeeLYD) }, totalCost, session);
+        await updateOrderStatuses(packages, session, at);
+        invoice = await createInvoice(req.user, id, packages, { ...payment, amountLYD: roundFee(Number(payment.amountLYD || 0) + totalFeeLYD) }, totalCost, session, at);
       }
       await cleanUpInventory(packages, session);
       await emitOrdersByNumber(packages.map(pkg => pkg.orderId), req.user, { session });

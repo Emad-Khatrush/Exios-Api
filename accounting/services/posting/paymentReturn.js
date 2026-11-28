@@ -109,7 +109,12 @@ async function byCurrency(orderId, category, refunds, session) {
 // credits: the claims paid beyond what they bill; profit: the overpayment kept; left: the money
 // paid, less supplier refunds (invoice) and earlier returns; max: what may go back now
 async function roomOf(orderId, category, session) {
-  const keys = await resolveClaimKeys({ orderId, category }, session);
+  // Every claim of that part: without packages named, resolveClaimKeys gives only the ones still
+  // owed, and a paid claim left with a credit (a fee lowered after it was paid) was never seen
+  const packageIds = category === 'receivedGoods'
+    ? ((await Order.findById(orderId).select('paymentList._id').session(session || null).lean())?.paymentList || []).map((p) => String(p._id))
+    : undefined;
+  const keys = await resolveClaimKeys({ orderId, category, ...(packageIds?.length && { packageIds }) }, session);
   const open = await openBalances(keys, session);
   const credits = keys.map((key) => ({ key, cents: Math.max(-(open.get(key) || 0), 0) })).filter((c) => c.cents > 0);
   const creditCents = credits.reduce((sum, c) => sum + c.cents, 0);

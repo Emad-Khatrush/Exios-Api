@@ -18,14 +18,14 @@ async function mayDeliverOnCredit(user) {
   return permissions ? permissions.includes('delivery_on_credit') : !!user.roles?.isAccountant;
 }
 
-async function prepare(input, total, wallet, user, session) {
+async function prepare(input, total, wallet, user, session, at = null) {
   if (!await mayDeliverOnCredit(user)) throw new ErrorHandler(403, 'التسليم مع دين متبقٍ يحتاج صلاحية «التسليم مع دين متبقٍ»؛ اطلبها من المدير');
   if (!Number.isFinite(total) || total < 0) throw fail('راجع أسعار الطرود ورسومها قبل التسليم');
   const amountUSD = round(input.amountUSD || 0), amountLYD = round(input.amountLYD || 0);
   if (![amountUSD, amountLYD].every(Number.isFinite) || amountUSD < 0 || amountLYD < 0) throw fail('راجع المبالغ المدفوعة');
   let rate = 0;
   if (amountLYD) {
-    const limits = await require('../accounting/services/walletRate').lydRateLimits(new Date());
+    const limits = await require('../accounting/services/walletRate').lydRateLimits(at || new Date());
     rate = Number(input.rate);
     if (!(rate > 0) || !Number.isFinite(rate)) throw fail('أدخل سعر صرف صحيحًا للدفع الجزئي بالدينار');
     if (limits && rate < limits.minimum - 1e-9) throw fail(`سعر الصرف أقل من الحد المسموح ${limits.minimum}`);
@@ -33,7 +33,7 @@ async function prepare(input, total, wallet, user, session) {
   if (amountUSD > Number(wallet.USD || 0) + 0.001 || amountLYD > Number(wallet.LYD || 0) + 0.001) throw fail('رصيد المحفظة لا يكفي للمبلغ المدفوع');
   const covered = round(amountUSD + (amountLYD ? amountLYD / rate : 0));
   if (covered > total + 0.001) throw fail('الدفعة أكبر من إجمالي الطرود المحددة');
-  await require('../accounting/services/periodGuard').assertOpenPeriod(user, new Date(), { session });
+  await require('../accounting/services/periodGuard').assertOpenPeriod(user, at || new Date(), { session });
   return { amountUSD, amountLYD, rate, covered };
 }
 
@@ -62,7 +62,8 @@ async function refresh(invoiceId, session) {
   return invoice;
 }
 
-async function deliver({ req, res, next, customerId, packages, totalCost, payment, session }) {
+// at: an earlier day an admin chose for the delivery (null = now); the invoice and debts carry it
+async function deliver({ req, res, next, customerId, packages, totalCost, payment, session, at = null }) {
   const helpers = require('./helperApi');
   const orders = await Order.find({ orderId: { $in: packages.map(pkg => pkg.orderId) } }).session(session).lean();
   if (orders.some(order => order.unsureOrder || order.isCanceled || order.isDeleted) || packages.some(pkg => !Number.isFinite(pkg.cost) || pkg.cost < 0)) throw fail('راجع اعتماد الطلبية وأسعار الطرود قبل التسليم على الحساب');
@@ -75,12 +76,12 @@ async function deliver({ req, res, next, customerId, packages, totalCost, paymen
   }
   const oldDebt = await Balance.exists({ order: { $in: orders.map(order => order._id) }, debtType: 'receivedGoods', balanceType: 'debt', status: { $in: ['open', 'overdue'] }, amount: { $gt: 0 }, deliveryInvoiceId: { $exists: false } }).session(session);
   if (oldDebt) throw fail('توجد ديون شحن سابقة غير مرتبطة بطرود محددة لهذه الطلبية؛ راجعها قبل التسليم الجزئي لمنع تكرار الدين');
-  const invoice = await helpers.createInvoice(req.user, customerId, packages, payment, totalCost, session);
+  const invoice = await helpers.createInvoice(req.user, customerId, packages, payment, totalCost, session, at);
   invoice.partialDelivery = true; await invoice.save({ session });
   for (const pkg of packages) await Order.updateOne({ orderId: pkg.orderId, 'paymentList._id': pkg.id }, { $set: { 'paymentList.$.creditDeliveryInvoiceId': invoice._id } }, { session });
-  await helpers.updateOrderStatuses(packages, session);
+  await helpers.updateOrderStatuses(packages, session, at);
   const settings = await require('../accounting/services/periodLock').lockPeriod(session);
-  if (settings?.liveEnabled) for (const order of orders) await require('../accounting/services/claims/sync').syncOrder(order._id, { session, user: req.user, date: new Date() });
+  if (settings?.liveEnabled) for (const order of orders) await require('../accounting/services/claims/sync').syncOrder(order._id, { session, user: req.user, date: at || new Date() });
   let dollars = cents(payment.amountUSD), dinars = cents(payment.amountLYD);
   for (const pkg of packages) {
     const order = byNumber.get(pkg.orderId);
@@ -100,7 +101,7 @@ async function deliver({ req, res, next, customerId, packages, totalCost, paymen
         order: order._id, balanceType: 'debt', debtType: 'receivedGoods', source: { kind: 'order' }, followsOrder: true,
         currency: 'USD', amount: remaining, initialAmount: remaining, status: 'open',
         deliveryInvoiceId: invoice._id, deliveryPackageId: pkg.id, deliveryClaimKeys: arKeys,
-        notes: `متبقي فاتورة تسليم #0${invoice.referenceId} · طلب ${pkg.orderId} · تتبع ${pkg.trackingNumber || pkg.id}` }], { session });
+        notes: `متبقي فاتورة تسليم #0${invoice.referenceId} · طلب ${pkg.orderId} · تتبع ${pkg.trackingNumber || pkg.id}`, ...(at && { createdAt: at }) }], { session });
       await emitAccountingEvent('balance', debt._id, {}, req.user, { session });
     }
   }

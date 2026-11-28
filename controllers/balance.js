@@ -271,6 +271,14 @@ module.exports.createPaymentHistory = async (req, res, next) => {
     if (typeof rate === 'boolean' || !Number.isFinite(rateValue) || rateValue < 0) {
       return next(new ErrorHandler(400, 'Exchange rate must be a non-negative number'));
     }
+    // Paid today; an earlier day only by an admin (owner 2026-11-28), never a later one
+    {
+      const { toDay } = require('../accounting/services/dates');
+      if (Number.isNaN(new Date(createdAt).getTime())) return next(new ErrorHandler(400, 'تاريخ السداد غير صالح'));
+      const paidDay = toDay(new Date(createdAt)), today = toDay(new Date());
+      if (paidDay > today) return next(new ErrorHandler(400, 'لا يمكن السداد بتاريخ لاحق لليوم'));
+      if (paidDay < today && !req.user?.roles?.isAdmin) return next(new ErrorHandler(403, 'السداد بتاريخ سابق للأدمن فقط'));
+    }
     try {
       await assertOpenPeriod(req.user, createdAt);
     } catch (error) {

@@ -23,14 +23,16 @@ const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$
 const round2 = (n) => Math.round(n * 100) / 100;
 const signed = (s) => (s.calculationType === '-' ? -1 : 1) * Number(s.amount || 0);
 
-// The customers the order belonged to before: whoever its claims were posted on, and A000
-async function previousCustomers(order, session) {
+// The customers the order really belonged to before: whoever its claims were posted on, and whoever
+// paid on it from their own wallet. A000 counts only when the order was on it (owner 2026-11-28: it
+// used to count always, so every order listed A000's deposits of other people).
+async function previousCustomers(order, linked, session) {
   const receivable = await resolveAccount('customer_receivable').catch(() => null);
   const fromBooks = receivable
     ? await JournalEntry.distinct('lines.partnerId', { lines: { $elemMatch: { orderId: order._id, accountId: receivable._id } } }).session(session || null)
     : [];
-  const placeholders = await User.find({ customerId: { $in: ['A000', 'a000'] } }).select('_id').session(session || null).lean();
-  return [...new Set([...fromBooks.filter(Boolean).map(String), ...placeholders.map((u) => String(u._id))])]
+  const payers = linked.length ? await UserStatement.distinct('user', { _id: { $in: linked.map(oid) } }).session(session || null) : [];
+  return [...new Set([...fromBooks, ...payers].filter(Boolean).map(String))]
     .filter((id) => id !== String(order.user));
 }
 
@@ -39,13 +41,14 @@ async function movableStatements(orderId, { session } = {}) {
   if (!mongoose.isValidObjectId(orderId)) throw new ErrorHandler(400, 'الطلب غير موجود');
   const order = await Order.findById(orderId).select('orderId user createdAt').session(session || null).lean();
   if (!order) throw new ErrorHandler(404, 'الطلب غير موجود');
-  const previous = await previousCustomers(order, session);
-  const placeholders = (await User.find({ customerId: { $in: ['A000', 'a000'] } }).select('_id').session(session || null).lean()).map((u) => String(u._id));
-  if (!previous.length) return { orderId: order.orderId, results: [] };
-
   const payments = await OrderPaymentHistory.find({ order: order._id, statementId: { $ne: null } }).select('statementId').session(session || null).lean();
   const posted = await JournalEntry.distinct('source.id', { 'source.model': 'UserStatement', 'lines.orderId': order._id }).session(session || null);
   const linked = [...payments.map((p) => p.statementId), ...posted].filter(Boolean).map(String);
+  const previous = await previousCustomers(order, linked, session);
+  if (!previous.length) return { orderId: order.orderId, results: [] };
+  // A000 among them: its deposits around the order are offered too (see below)
+  const placeholders = (await User.find({ customerId: { $in: ['A000', 'a000'] } }).select('_id').session(session || null).lean())
+    .map((u) => String(u._id)).filter((id) => previous.includes(id));
   const mention = new RegExp(escapeRegex(order.orderId), 'i');
   const statements = await UserStatement.find({
     user: { $in: previous.map(oid) },

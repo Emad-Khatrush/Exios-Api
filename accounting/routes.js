@@ -299,6 +299,7 @@ const MODEL_PERMISSIONS = {
 const byModel = (req, res, next) => can(MODEL_PERMISSIONS[req.params.model] || 'setup')(req, res, next);
 router.post('/documents/:model/:id/cancel', byModel, P.cancel, documents.cancel);
 router.post('/documents/:model/:id/attachments', byModel, upload.array('files'), documents.addAttachments);
+router.delete('/documents/:model/:id/attachments', byModel, documents.removeAttachment);
 
 router.get('/reports/abandoned', P.reports, require('./controllers/util').handle(async (req, res) => res.json(await require('./services/abandoned').abandonedList())));
 router.get('/reports/compensated', P.reports, require('./controllers/util').handle(async (req, res) => res.json({ results: await require('./services/packageCompensation').compensatedList() })));

@@ -16,7 +16,7 @@ const Orders = require('../models/order');
 const {
   validatePackages, validatePayment, loadDeliverablePackages, redeemDeliveryPoints, getUserWalletMap, withCalculatedRate,
   checkSufficientFunds, allocatePayment, claimPackagesForDelivery, payAllocations, payFeesLYD,
-  updateOrderStatuses, createInvoice, invoiceItem, pointsUsdOf, cleanUpInventory,
+  updateOrderStatuses, createInvoice, invoiceItem, pointsUsdOf, cleanUpInventory, deliveryMoment,
 } = require('./helperApi');
 
 // A batch of 8 is ~370 round trips: a few seconds even when the database is far away
@@ -37,6 +37,12 @@ const DeliveryJob = mongoose.models.DeliveryJob || mongoose.model('DeliveryJob',
   invoiced: { total: { type: Number, default: 0 }, amountUSD: { type: Number, default: 0 }, amountLYD: { type: Number, default: 0 } },
   stoppedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   stoppedAt: Date,
+  // An earlier day an admin chose for the delivery (deliveryMoment); every batch is recorded on it
+  deliveredAt: Date,
+  // false: the shipping only, the fees stay owed (utils/packageFees.js)
+  payFees: { type: Boolean, default: true },
+  // The dinars per dollar typed to pay the dinar fees in dollars (feeMode 'usd')
+  feeRate: Number,
   version: { type: Number, default: 0 },
 }, { timestamps: true, collection: 'deliveryjobs' }));
 
@@ -56,6 +62,7 @@ async function start(req, customerId, body) {
   const paymentAmounts = validatePayment(body.payment, { allowZero: true });
   const points = require('../accounting/services/loyalty').pointsOfPayment(body.points);
   const feeMode = body.feeMode === 'usd' ? 'usd' : 'separate';
+  const deliveredAt = await deliveryMoment(req.user, body.deliveredAt);
 
   // One transaction: the points sent with the delivery are paid once here, over every selected
   // package, so the batches see the reduced costs; the job is recorded only if all of it passes
@@ -67,7 +74,7 @@ async function start(req, customerId, body) {
     await redeemDeliveryPoints(customerId, body.selectedPackages, points, { session, req });
 
     // The whole delivery is checked once, as a single delivery would be
-    const { packages, totalCost, totalFeeLYD } = await loadDeliverablePackages(customerId, body.selectedPackages, { feeMode, session });
+    const { packages, totalCost, totalFeeLYD } = await loadDeliverablePackages(customerId, body.selectedPackages, { feeMode, session, payFees: body.payFees !== false, feeRate: body.feeRate });
     if (!paymentAmounts.amountUSD && !paymentAmounts.amountLYD && totalCost > 0) {
       throw new ErrorHandler(400, 'Payment amount cannot be zero');
     }
@@ -76,7 +83,8 @@ async function start(req, customerId, body) {
     const allocations = allocatePayment(packages, payment);
 
     const [created] = await DeliveryJob.create([{
-      customer: customerId, createdBy: req.user?._id, feeMode, totalCost,
+      customer: customerId, createdBy: req.user?._id, feeMode, totalCost, ...(deliveredAt && { deliveredAt }), payFees: body.payFees !== false,
+      ...(feeMode === 'usd' && Number(body.feeRate) > 0 && { feeRate: Number(body.feeRate) }),
       payment: { amountUSD: payment.amountUSD, amountLYD: payment.amountLYD, rate: payment.rate || 0 },
       batches: Math.ceil(packages.length / BATCH_SIZE),
       packages: packages.map((pkg, i) => ({
@@ -100,7 +108,7 @@ async function next(req, jobId) {
     const chunk = job.packages.filter((p) => p.batch === batch);
     const customerId = job.customer;
 
-    const { packages, feesLYD } = await loadDeliverablePackages(customerId, chunk.map(({ id, orderId, trackingNumber }) => ({ id, orderId, trackingNumber })), { feeMode: job.feeMode, session });
+    const { packages, feesLYD } = await loadDeliverablePackages(customerId, chunk.map(({ id, orderId, trackingNumber }) => ({ id, orderId, trackingNumber })), { feeMode: job.feeMode, session, payFees: job.payFees !== false, ...(job.feeRate && { feeRate: job.feeRate }) });
     // The payment was spread on the costs seen at the start; a cost changed since is refused
     packages.forEach((pkg, i) => {
       if (Math.abs(Number(pkg.cost) - Number(chunk[i].cost)) > 0.005) {
@@ -108,16 +116,18 @@ async function next(req, jobId) {
       }
     });
 
-    await claimPackagesForDelivery(customerId, packages, session);
+    const at = job.deliveredAt || null;
+    const dated = at ? { ...req, user: req.user, deliveryAt: at } : req;
+    await claimPackagesForDelivery(customerId, packages, session, at);
     const settings = await require('../accounting/services/periodLock').lockPeriod(session);
     if (settings?.liveEnabled) {
       const affected = await Orders.find({ orderId: { $in: packages.map((pkg) => pkg.orderId) } }).select('_id').session(session);
-      for (const order of affected) await require('../accounting/services/claims/sync').syncOrder(order._id, { session, user: req.user, date: new Date() });
+      for (const order of affected) await require('../accounting/services/claims/sync').syncOrder(order._id, { session, user: req.user, date: at || new Date() });
     }
     const rate = Number(job.payment.rate || 0);
-    await payAllocations(req, null, null, customerId, packages, chunk.map(({ usd, lyd }) => ({ usd, lyd })), rate, session);
-    await payFeesLYD(req, null, null, customerId, feesLYD, session);
-    await updateOrderStatuses(packages, session);
+    await payAllocations(dated, null, null, customerId, packages, chunk.map(({ usd, lyd }) => ({ usd, lyd })), rate, session);
+    await payFeesLYD(dated, null, null, customerId, feesLYD, session);
+    await updateOrderStatuses(packages, session, at);
 
     // The delivery's one invoice: made by the first batch, each next batch adds its lines
     const batchUSD = round2(chunk.reduce((s, p) => s + p.usd, 0));
@@ -130,7 +140,7 @@ async function next(req, jobId) {
     };
     let { invoiceId } = job;
     if (!invoiceId) {
-      invoiceId = (await createInvoice(req.user, customerId, packages, { amountUSD: invoiced.amountUSD, amountLYD: invoiced.amountLYD, rate }, invoiced.total, session))._id;
+      invoiceId = (await createInvoice(req.user, customerId, packages, { amountUSD: invoiced.amountUSD, amountLYD: invoiced.amountLYD, rate }, invoiced.total, session, at))._id;
     } else {
       const batchPoints = pointsUsdOf(packages);
       await Invoices.updateOne({ _id: invoiceId }, { $push: { list: { $each: packages.map(invoiceItem) } }, $set: invoiced, ...(batchPoints > 0 && { $inc: { pointsUsd: batchPoints } }) }, { session });

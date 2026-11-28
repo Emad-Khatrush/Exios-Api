@@ -66,6 +66,22 @@ function calculateRate(amountUSD, amountLYD, totalCost) {
   return Math.round((amountLYD / remainingUSD) * 10000) / 10000;
 }
 
+// The day a delivery is recorded on (owner 2026-11-28): today unless an admin picks an earlier day,
+// then the wallet deduction, the payments, the invoice and any debt carry that moment. null = now,
+// as before. A closed accounting period is still the owner's alone (assertOpenPeriod).
+async function deliveryMoment(user, value, { session } = {}) {
+  if (value === undefined || value === null || value === '') return null;
+  const at = new Date(value);
+  if (Number.isNaN(at.getTime())) throw new ErrorHandler(400, 'تاريخ التسليم غير صالح');
+  const { toDay } = require('../accounting/services/dates');
+  const now = new Date();
+  if (toDay(at) > toDay(now)) throw new ErrorHandler(400, 'لا يمكن التسليم بتاريخ لاحق لليوم');
+  if (toDay(at) === toDay(now)) return null;
+  if (!user?.roles?.isAdmin) throw new ErrorHandler(403, 'التسليم بتاريخ سابق للأدمن فقط');
+  await require('../accounting/services/periodGuard').assertOpenPeriod(user, at, { session });
+  return at;
+}
+
 function withCalculatedRate(payment, totalCost) {
   const rate = calculateRate(payment.amountUSD, payment.amountLYD, totalCost);
   if (payment.amountLYD > 0 && rate <= 0) {
@@ -80,11 +96,22 @@ function withCalculatedRate(payment, totalCost) {
 // feeMode 'separate' (the default) a fee in dinars is paid from the dinar wallet on its own, beside
 // the shipping; with 'usd' it is converted at today's rate and paid with the shipping. Either way
 // its dollar value is refreshed at today's rate first, so the books and the wallet agree.
-async function loadDeliverablePackages(customerId, selectedPackages, { feeMode = 'separate', session } = {}) {
+// payFees false (owner 2026-11-28): the shipping only; the fees stay owed on their own claims and
+// are paid later from the order (utils/packageFees.js)
+// feeRate: the dinars per dollar the staff typed to pay the dinar fees in dollars (feeMode 'usd'),
+// instead of the settings' rate; never below the lowest rate allowed for a wallet payment
+async function loadDeliverablePackages(customerId, selectedPackages, { feeMode = 'separate', session, payFees = true, feeRate } = {}) {
   const seen = new Set();
   const packages = [];
   const feesLYD = [];
   let todayRate = null;
+  if (feeRate !== undefined && feeRate !== null && feeRate !== '') {
+    const typed = Number(feeRate);
+    if (!(typed > 0) || !Number.isFinite(typed)) throw new ErrorHandler(400, 'اكتب سعر صرف صحيحًا لتحويل الرسوم إلى الدولار');
+    const limits = await require('../accounting/services/walletRate').lydRateLimits(new Date());
+    if (limits && typed < limits.minimum - 1e-9) throw new ErrorHandler(400, `سعر صرف الرسوم أقل من المسموح. سعر المحاسب ${limits.rate}، وأقل سعر ${limits.minimum}.`);
+    if (feeMode === 'usd') todayRate = Math.round(typed * 10000) / 10000;
+  }
 
   for (const selected of selectedPackages) {
     const packageId = String(selected?.id || '');
@@ -108,7 +135,7 @@ async function loadDeliverablePackages(customerId, selectedPackages, { feeMode =
     // The fees beside the shipping: transport to another office and customs clearance (same rules)
     let feeUSD = 0;
     const feesOf = {};
-    for (const field of FEE_FIELDS) {
+    for (const field of payFees ? FEE_FIELDS : []) {
       const fee = item.deliveredPackages?.[field];
       if (!(Number(fee?.amount) > 0)) continue;
       feesOf[field] = fee;
@@ -200,7 +227,7 @@ async function redeemDeliveryPoints(customerId, selectedPackages, points, { sess
 
 // Claim packages before any wallet movement. A competing transaction conflicts and retries,
 // then sees the package already received instead of charging it again.
-async function claimPackagesForDelivery(customerId, selectedPackages, session) {
+async function claimPackagesForDelivery(customerId, selectedPackages, session, at = null) {
   for (const selected of selectedPackages) {
     const claimed = await Orders.updateOne({
       orderId: selected.orderId,
@@ -208,7 +235,7 @@ async function claimPackagesForDelivery(customerId, selectedPackages, session) {
       isCanceled: { $ne: true },
       unsureOrder: { $ne: true },
       paymentList: { $elemMatch: { _id: new ObjectId(selected.id), 'status.received': { $ne: true } } },
-    }, { $set: { 'paymentList.$.status.received': true, 'paymentList.$.shippingRecognitionFrom': new Date() } }, { session });
+    }, { $set: { 'paymentList.$.status.received': true, 'paymentList.$.shippingRecognitionFrom': at || new Date() } }, { session });
     if (claimed.modifiedCount !== 1) {
       throw new ErrorHandler(409, `Package ${selected.trackingNumber || selected.id} was already delivered. Refresh and try again.`);
     }
@@ -337,12 +364,14 @@ async function useWalletBalance(req, res, next, id, pkg, amount, currency, rate,
     const previousTotal = lastUserStatement.length > 0 ? Number(lastUserStatement[0].total || 0) : 0;
     const statementTotal = roundToTwo(previousTotal - amountToDeduct);
 
+    // A delivery recorded on an earlier day (deliveryMoment) dates its deduction and payment with it
+    const at = req?.deliveryAt || new Date();
     const statementData = {
       user: id,
       createdBy: req.user,
       calculationType: '-',
       paymentType: 'wallet',
-      createdAt: new Date(),
+      createdAt: at,
       description: pkg?.feeOnly ? `${(FEE_KEYS.find((f) => f.field === pkg.feeField) || FEE_KEYS[0]).label} ${pkg?.trackingNumber || ''}` : `تم دفع قيمة الشحن ${pkg?.trackingNumber || ''}`,
       amount: amountToDeduct,
       currency,
@@ -364,7 +393,7 @@ async function useWalletBalance(req, res, next, id, pkg, amount, currency, rate,
         paymentType: 'wallet',
         receivedAmount: amountToDeduct,
         currency,
-        createdAt: new Date(),
+        createdAt: at,
         rate: Number(rate) || 0,
         category: 'receivedGoods',
         list: [pkg],
@@ -399,7 +428,7 @@ async function payFeesLYD(req, res, next, id, feesLYD, session) {
   }
 }
 
-async function updateOrderStatuses(selectedPackages, session) {
+async function updateOrderStatuses(selectedPackages, session, at = null) {
   for (const selected of selectedPackages) {
     const order = await Orders.findOne({ orderId: selected.orderId }).session(session);
     const item = order.paymentList.id(selected.id);
@@ -411,7 +440,7 @@ async function updateOrderStatuses(selectedPackages, session) {
     const activities = order.activity || [];
     activities.push({
       country: order.placedAt === 'tripoli' ? 'مكتب طرابلس' : 'مكتب بنغازي',
-      createdAt: new Date(),
+      createdAt: at || new Date(),
       description: `تم استلام العميل الطرد ${item?.deliveredPackages?.trackingNumber} بنجاح`,
     });
     order.activity = activities;
@@ -455,7 +484,7 @@ const invoiceItem = (pkg) => ({
 // What loyalty points paid on a delivery's packages, in dollars
 const pointsUsdOf = (packages) => roundToTwo((packages || []).reduce((sum, pkg) => sum + (Number(pkg?.pointsUsd) || 0), 0));
 
-async function createInvoice(user, customerId, selectedPackages, payment, totalCost, session) {
+async function createInvoice(user, customerId, selectedPackages, payment, totalCost, session, at = null) {
   const latestInvoice = await Invoices.findOne({})
     .sort({ referenceId: -1 })
     .select('referenceId')
@@ -476,6 +505,8 @@ async function createInvoice(user, customerId, selectedPackages, payment, totalC
     amountLYD: payment.amountLYD || 0,
     rate: payment.rate || 0,
     list: selectedPackages.map(invoiceItem),
+    // Cancelling finds the invoice's payments by time, so it carries the same moment as they do
+    ...(at && { createdAt: at }),
   };
   // total is what was left to pay; pointsUsd what loyalty points paid on the shipping before
   const pointsUsd = pointsUsdOf(selectedPackages);
@@ -792,4 +823,4 @@ try {
 }
 
 module.exports = {
-  payFeesLYD, cancelInvoicePackages, deliveryInvoiceOf, refundWalletPayment, statementOfPayment, getPurchaseItemsByDate, getInvoicesQuery, formatDate, cleanUpInventory, isNewCustomer, createInvoice, invoiceItem, pointsUsdOf, updateOrderStatuses, useWalletBalance, processPackagesPayment, allocatePayment, payAllocations, checkSufficientFunds, truncateToTwo, getUserWalletMap, validatePayment, validatePackages, loadDeliverablePackages, redeemDeliveryPoints, claimPackagesForDelivery, calculateRate, withCalculatedRate };
+  payFeesLYD, cancelInvoicePackages, deliveryInvoiceOf, refundWalletPayment, statementOfPayment, getPurchaseItemsByDate, getInvoicesQuery, formatDate, cleanUpInventory, isNewCustomer, createInvoice, invoiceItem, pointsUsdOf, updateOrderStatuses, useWalletBalance, processPackagesPayment, allocatePayment, payAllocations, checkSufficientFunds, truncateToTwo, getUserWalletMap, validatePayment, validatePackages, loadDeliverablePackages, redeemDeliveryPoints, claimPackagesForDelivery, calculateRate, withCalculatedRate, deliveryMoment };

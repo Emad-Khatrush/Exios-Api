@@ -110,7 +110,21 @@ const snapshot = (order, pkg) => {
   return JSON.parse(JSON.stringify(cast.toObject({ depopulate: true })));
 };
 
-async function guardMeasures(before, packages, user, { partial = false } = {}) {
+// receivedByAdmin: the admin may tick or untick «Received» itself; the rest of a delivered
+// package stays as it was saved
+const withoutReceived = (data) => ({ ...data, status: { ...(data.status || {}), received: undefined } });
+// A delivered package's fees change only through their own route (utils/packageFees.js): the general
+// editor neither compares them (a page opened before a fee was saved) nor changes them
+// The same for what the system and the books keep on a package themselves (the day its shipping was
+// earned, its credit delivery invoice, the free shipping offer, an abandonment or compensation): a
+// page opened before the accounting queue wrote them must not be refused. They are kept as stored
+// (the package is replaced by the saved one below, and keepDeliveryState).
+const withoutFees = (data) => ({
+  ...data, shippingRecognitionFrom: undefined, creditDeliveryInvoiceId: undefined, freeShippingOffer: undefined,
+  deliveredPackages: { ...(data.deliveredPackages || {}), abandoned: undefined, compensation: undefined, ...Object.fromEntries(FEE_FIELDS.map((field) => [field, undefined])) },
+});
+
+async function guardMeasures(before, packages, user, { partial = false, receivedByAdmin = false } = {}) {
   if (!before || !Array.isArray(packages)) return;
   const ids = packages.filter(pkg => pkg?._id).map(pkg => String(pkg._id));
   if (new Set(ids).size !== ids.length) throw new ErrorHandler(400, 'لا يمكن تكرار الطرد نفسه في الطلبية.');
@@ -129,18 +143,22 @@ async function guardMeasures(before, packages, user, { partial = false } = {}) {
     if (!old.status?.received) continue;
     const index = packages.findIndex(pkg => String(pkg?._id) === id);
     if (index === -1 && partial) continue;
-    if (index === -1 || !isDeepStrictEqual(snapshot(before, old), snapshot(before, packages[index]))) {
+    const comparable = receivedByAdmin ? (data) => withoutFees(withoutReceived(data)) : withoutFees;
+    if (index === -1 || !isDeepStrictEqual(comparable(snapshot(before, old)), comparable(snapshot(before, packages[index])))) {
       throw new ErrorHandler(403, 'لا يمكن تعديل بيانات الطرد أو حذفه بعد تسليمه، بما في ذلك من حساب المحاسب.');
     }
     // Preserve the exact saved data and historical fee/volumetric conversions.
+    const received = packages[index]?.status?.received;
     packages[index] = old.toObject({ depopulate: true });
+    if (receivedByAdmin) packages[index].status = { ...(packages[index].status || {}), received: received === true };
   }
 }
 
-// 'Received' (handed to the customer) is never ticked by hand (owner's decision 2026-10-04): it is
-// set by delivering the packages with their payment (markPackagesAsDelivered) and undone by
-// cancelling that delivery invoice. A package keeps what is stored; a new one is not received.
-function keepDeliveryState(oldOrder, packages) {
+// 'Received' (handed to the customer) is set by delivering the packages with their payment
+// (markPackagesAsDelivered) and undone by cancelling that delivery invoice (owner 2026-10-04).
+// A package keeps what is stored; a new one is not received. Only an admin ticks or unticks it
+// by hand (owner 2026-11-28, receivedByAdmin).
+function keepDeliveryState(oldOrder, packages, { receivedByAdmin = false } = {}) {
   (packages || []).forEach((pkg) => {
     if (!pkg) return;
     const old = pkg._id && (oldOrder?.paymentList || []).find((p) => String(p._id) === String(pkg._id));
@@ -151,7 +169,7 @@ function keepDeliveryState(oldOrder, packages) {
     if (old?.freeShippingOffer) pkg.freeShippingOffer = old.freeShippingOffer.toObject ? old.freeShippingOffer.toObject() : old.freeShippingOffer;
     else delete pkg.freeShippingOffer;
     if (old?.freeShippingOffer?.enabled && pkg.deliveredPackages) pkg.deliveredPackages.exiosPrice = 0;
-    pkg.status = { ...(pkg.status || {}), received: !!old?.status?.received };
+    pkg.status = { ...(pkg.status || {}), received: receivedByAdmin ? pkg.status?.received === true : !!old?.status?.received };
     // Set only by accounting (abandoned goods, a compensation): an order edit keeps what is stored
     if (pkg.deliveredPackages) {
       for (const field of ['abandoned', 'compensation']) {

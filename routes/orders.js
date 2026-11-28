@@ -108,6 +108,22 @@ router.route('/orders/:id/confirmItemsChanges')
 router.route('/user/:id/packages')
         .get(protect, anyStaff(allowDeliveryStaff), orders.getUserPackagesOfOrdersAdmin)
 
+// A package's transport and customs fees on their own (utils/packageFees.js, owner 2026-11-28)
+const feeRoute = (fn) => async (req, res, next) => {
+  try {
+    res.status(200).json(await fn(req));
+  } catch (error) {
+    next(new (require('../utils/errorHandler'))(error.statusCode || 500, error.message));
+  }
+};
+// X-Tracking > رسوم الطرود: every fee of the open orders (admins, and staff the owner gives package_fees)
+router.get('/package-fees/board', protect, allow(['package_fees'], isAdmin), feeRoute(() => require('../utils/packageFees').feesBoard()));
+router.get('/orders/:id/package-fees', protect, anyStaff(allowAdminsAndEmployee), feeRoute((req) => require('../utils/packageFees').listFees(req.params.id)));
+router.put('/orders/:id/packages/:packageId/fees', protect, allow(['invoices_edit'], allowAdminsAndEmployee),
+  feeRoute((req) => require('../utils/packageFees').updateFees(req, req.params.id, req.params.packageId, req.body || {})));
+router.post('/orders/:id/package-fees/pay', protect, allow(['invoices_payments', 'delivery'], allowDeliveryStaff),
+  feeRoute((req) => require('../utils/packageFees').payFee(req, req.params.id, req.body || {})));
+
 router.route('/user/:id/markAsDelivered')
         .post(protect, allow(['delivery'], allowDeliveryStaff), orders.markPackagesAsDelivered)
 

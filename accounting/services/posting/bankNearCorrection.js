@@ -42,8 +42,9 @@ async function correct(lineId, input, { session, req }) {
     const last = lines[lines.length - 1];
     last.amount = round(last.amount + (newMinor - oldMinor) / unit);
     if (!(last.amount > 0)) throw fail('الفرق أكبر من آخر سطر في الفاتورة؛ صحّحها من صفحتها');
+    // The statement is what was really paid: the payment follows the corrected bill
     const edit = { updatedAt: bill.updatedAt, day: line.day, reason: note, vendorId: bill.vendorId, vendorRef: bill.vendorRef, note: bill.note,
-      currency: bill.currency, rate: bill.rate, lines };
+      currency: bill.currency, rate: bill.rate, lines, paidOnSpot: 'follow' };
     const billFinancialEdit = require('../billFinancialEdit');
     const preview = await billFinancialEdit.preview(bill._id, edit);
     if (!preview.autoPayment) throw fail('لا يمكن تصحيح دفعة هذه الفاتورة تلقائيًا؛ صحّحها من صفحتها');
