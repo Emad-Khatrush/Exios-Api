@@ -187,6 +187,21 @@ const CHECKS = {
       includingHistorical: build(items) };
   },
 
+  // A confirmed purchase order whose unpaid rest has no invoice debt, or a debt short of it (owner
+  // 2026-11-30: order 100$, paid 30$, so 70$ should be a debt; a 60$ debt is 10$ short)
+  async purchaseDebtGap() {
+    const { settings, count } = await getConfig();
+    const migrationDay = count?.day || settings?.migrationDate || (settings?.cutoffAt ? toDay(settings.cutoffAt) : null);
+    const rows = await require('../purchaseRemaining').purchaseRemaining({});
+    const items = rows.filter((r) => r.gap >= 100).sort((a, b) => b.gap - a.gap).map((r) => ({
+      day: r.day ? toDay(r.day) : null, label: `${r.orderNumber} · ${r.debts ? 'دين ناقص' : 'بلا دين'}`, usd: r.gap,
+      note: `المتبقي ${r.remaining / 100}$ · الديون المفتوحة ${r.debts / 100}$`, url: `/invoice/${r.orderId}/edit`,
+    }));
+    const build = (list) => result('purchaseDebtGap', 'warn', 'طلبية شراء مؤكدة متبقيها بلا دين كافٍ',
+      'المتبقي = قيمة الطلبية ناقص ما دُفع منها. افتح دينًا «فاتورة شراء» بالفرق من الطلبية، أو علّمه «تمت المراجعة» إن كان مقصودًا.', list, '/balances');
+    return { ...build(migrationDay ? items.filter((item) => item.day && item.day > migrationDay) : items), migrationDay, includingHistorical: build(items) };
+  },
+
   // 7. A cancelled order whose supplier cost is still waiting (owner's decision: the customer
   // got everything back on cancelling; the cost waits here until the accountant settles it)
   async canceledOrderCosts() {
@@ -569,7 +584,7 @@ const latest = async () => {
   // Refresh views whose scope depends on current settings rather than showing
   // yesterday's threshold and candidates from the saved daily snapshot.
   if (report) {
-    const dynamicKeys = ['purchases', 'writeOffCandidates'];
+    const dynamicKeys = ['purchases', 'writeOffCandidates', 'purchaseDebtGap'];
     const fresh = (await runChecks({ only: dynamicKeys })).results;
     report.results = (report.results || []).filter(row => !dynamicKeys.includes(row.key)).concat(fresh);
     report.errorCount = report.results.filter(row => row.severity === 'error' && row.count > 0).length;

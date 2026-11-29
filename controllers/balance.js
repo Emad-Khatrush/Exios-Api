@@ -210,6 +210,21 @@ module.exports.createBalance = async (req, res, next) => {
   }
 }
 
+// What a purchase order still owes beyond its open invoice debts: fills the new-debt form (owner
+// 2026-11-30). Amounts are dollar cents; rate is the system dollar rate, to show dinars
+module.exports.purchaseRemaining = async (req, res, next) => {
+  try {
+    const orderId = String(req.query.orderId || '').trim();
+    if (!orderId) return next(new ErrorHandler(400, errorMessages.FIELDS_EMPTY));
+    const [row] = await require('../accounting/services/purchaseRemaining').purchaseRemaining({ orderNumber: orderId });
+    if (!row) return res.status(200).json({ found: false });
+    const { user, ...rest } = row;
+    res.status(200).json({ found: true, ...rest });
+  } catch (error) {
+    return next(new ErrorHandler(error.statusCode || 500, error.message));
+  }
+};
+
 // ---- Paying a debt with loyalty points (owner 2026-11-24) ----
 // Points pay a debt opened on an order for its purchase invoice or its shipping (received goods), in
 // dollars, under the same rules as any payment with points: at most 20% of what that invoice billed,

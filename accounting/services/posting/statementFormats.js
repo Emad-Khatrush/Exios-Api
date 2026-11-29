@@ -378,6 +378,88 @@ const aswaq = {
   },
 };
 
+// ---- Aswaq's Arabic ledger («دفتر الأستاذ - قراءة القيود غير المرحلة», owner 2026-11-30) ----
+// Each line comes out glued and partly reversed: "16244.5001,098.63115فاتورة خدمية رقم 4-1-2026" is
+// the description's number 1624, the debit 4.500, the balance 1,098.631 and the entry number 15. Only
+// the balance is certain (the last amount with three decimals, before the entry number), so each
+// movement is what moved the balance from the line before; the report's totals must agree, or
+// nothing is read. A debit (an invoice) raises what we owe Aswaq: money out on the partner account.
+const LEDGER_AMOUNT = /-?\d{1,3}(?:,\d{3})*\.\d{3}/g;
+const LEDGER_DATE = /(\d{1,2})-(\d{1,2})-(\d{4})/;
+const ledgerNumber = (text) => Number(String(text).replace(/,/g, ''));
+const round3 = (value) => Math.round(value * 1000) / 1000;
+const ledgerFormat = (value) => value.toLocaleString('en-US', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+// "دبي126 رحلة رقم 11726فاتورة شحن رقم" → "فاتورة شحن رقم 11726 رحلة رقم 126 دبي"
+const ledgerWords = (text) => (String(text).match(/\d+(?:\.\d+)?|[^\d]+/g) || []).map((part) => part.trim()).filter(Boolean).reverse().join(' ');
+
+const aswaqLedger = {
+  name: 'أسواق - دفتر الأستاذ (عربي)',
+  detect: (text) => /أسواق/.test(text) && /دفتر\s*الأستاذ/.test(text) && /رقم\s*الرصيد\s*دائن\s*مدين/.test(text),
+  currency: (text) => (/العملة:[^\n]*\$/.test(text) ? 'USD' : null),
+  parse(text, pages = []) {
+    const lines = [];
+    for (const items of pages) {
+      const sorted = items.filter((item) => item.text.trim()).sort((a, b) => b.y - a.y || b.x - a.x);
+      for (const item of sorted) {
+        const last = lines[lines.length - 1];
+        if (last && Math.abs(last.y - item.y) <= 2) last.items.push(item.text);
+        else lines.push({ y: item.y, items: [item.text] });
+      }
+    }
+    const rows = [];
+    let previous = null; let totals = null; let started = false; let open = null; let openingDebit = 0;
+    for (const line of lines) {
+      const joined = line.items.join('');
+      if (/رقم\s*الرصيد\s*دائن\s*مدين/.test(joined)) { started = true; continue; }
+      if (!started) continue;
+      // Each piece: its leading figures belong to the amount columns, the rest to the description
+      let figures = ''; const words = []; let day = null;
+      line.items.forEach((piece) => {
+        const date = piece.match(LEDGER_DATE);
+        if (date) day = `${date[3]}-${date[2].padStart(2, '0')}-${date[1].padStart(2, '0')}`;
+        const rest = piece.replace(LEDGER_DATE, ' ').trim();
+        const lead = rest.match(/^-?[\d,.]+/);
+        figures += lead ? lead[0] : '';
+        if (rest.slice(lead ? lead[0].length : 0).trim()) words.push(rest.slice(lead ? lead[0].length : 0));
+      });
+      const amounts = [...figures.matchAll(LEDGER_AMOUNT)];
+      if (/المجموع/.test(joined)) {
+        if (amounts.length >= 2) totals = { debit: ledgerNumber(amounts[0][0]), credit: ledgerNumber(amounts[1][0]) };
+        break;
+      }
+      if (/الرصيد السابق/.test(joined)) { previous = amounts.length ? ledgerNumber(amounts[amounts.length - 1][0]) : 0; continue; }
+      // A line with no date and no balance is the wrapped end of the description above it ("الصين")
+      if (!day || !amounts.length) {
+        if (open && !amounts.length && !day) open.description = `${open.description} ${ledgerWords(words.join(' '))}`.trim();
+        continue;
+      }
+      const balanceMatch = amounts[amounts.length - 1];
+      const balance = ledgerNumber(balanceMatch[0]);
+      const number = figures.slice(balanceMatch.index + balanceMatch[0].length).replace(/\D/g, '');
+      const moved = round3(balance - (previous ?? 0));
+      previous = balance;
+      // The opening entry is the balance carried in, not a movement to import
+      if (/القيد الافتتاحي/.test(joined)) { openingDebit += Math.max(moved, 0); open = null; continue; }
+      if (!moved) continue;
+      // What is left before the amount is the description's own number ("1624" of "فاتورة خدمية رقم 1624")
+      const before = figures.slice(0, balanceMatch.index);
+      let own = before.endsWith(ledgerFormat(Math.abs(moved))) ? before.slice(0, -ledgerFormat(Math.abs(moved)).length) : '';
+      // A number cut in two by the line ("541128" … " من9"): its last digits end the next piece
+      const tail = own && words[1]?.match(/^(.*?)(\d+)$/);
+      if (tail) { own += tail[2]; words[1] = tail[1]; }
+      const description = [ledgerWords(words[0] || ''), own, ...words.slice(1).map(ledgerWords)].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+      open = { day, description, reference: number, amount: -moved, balanceAfter: -balance };
+      rows.push(open);
+    }
+    if (!totals) return rows;
+    // The report's totals count the opening entry too; a balance read wrong breaks one of them
+    const debit = openingDebit + rows.reduce((sum, row) => sum + (row.amount < 0 ? -row.amount : 0), 0);
+    const credit = rows.reduce((sum, row) => sum + (row.amount > 0 ? row.amount : 0), 0);
+    if (Math.abs(round3(debit) - totals.debit) > 0.0005 || Math.abs(round3(credit) - totals.credit) > 0.0005) return [];
+    return rows;
+  },
+};
+
 // Wasl's amounts are glued in plain text. Read their actual PDF columns instead of guessing.
 const wasl = {
   name: 'وصل - كشف الحساب بالدولار',
@@ -419,7 +501,7 @@ const wasl = {
 };
 
 // Kuveyt Türk card is read by the general reader (its amounts are followed by "TL").
-const FORMATS = [garantiCard, garantiAccount, kuveytAccount, albarakaCard, albarakaAccount, almutaheda, aswaq, wasl];
+const FORMATS = [garantiCard, garantiAccount, kuveytAccount, albarakaCard, albarakaAccount, almutaheda, aswaq, aswaqLedger, wasl];
 
 function readKnownFormat(text, { pages } = {}) {
   const format = FORMATS.find((item) => item.detect(text));

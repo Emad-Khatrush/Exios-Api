@@ -16,6 +16,9 @@ router.route('/balances')
       .get(protect, allow(['debts'], allowAdminsAndEmployee), balance.getBalances)
       .post(protect, allow(['debts'], allowAdminsAndEmployee), balance.createBalance);
 
+// A purchase order's remaining less its open invoice debts (fills the new-debt form)
+router.get('/balances/purchase-remaining', protect, allow(['debts'], allowAdminsAndEmployee), balance.purchaseRemaining);
+
 router.route('/balances/:id')
       .delete(protect, isAdmin, balance.deleteBalance);
 
