@@ -155,7 +155,11 @@ async function loadDeliverablePackages(customerId, selectedPackages, { feeMode =
         feeUSD += Number(fee.amount);
       }
     }
-    const feeView = (fee) => (fee ? { amount: Number(fee.amount), currency: fee.currency || 'USD', paidIn: fee.currency === 'LYD' && feeMode !== 'usd' ? 'LYD' : 'USD' } : undefined);
+    // usd: the fee's dollar value at this delivery, so the invoice shows the fees apart from the shipping
+    const feeView = (fee) => (fee ? {
+      amount: Number(fee.amount), currency: fee.currency || 'USD', paidIn: fee.currency === 'LYD' && feeMode !== 'usd' ? 'LYD' : 'USD',
+      usd: fee.currency === 'LYD' ? roundToTwo(Number(fee.amount) / todayRate) : Number(fee.amount),
+    } : undefined);
 
     packages.push({
       ...selected,
