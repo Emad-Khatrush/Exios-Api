@@ -533,6 +533,14 @@ const CHECKS = {
     return result('writeOffCandidates', 'info', title, 'راجعها مع العميل؛ ما لن يُدفع يُشطب من صفحة الطلب في المحاسبة (المطالبات ← شطب). الشطب يُبقي الإيراد بقدر ما دُفع ويُحمِّل التكلفة كاملة.', items);
   },
 
+  // A carrier invoice split over trips of one bill of lading, whose trips' weights changed after it
+  // was posted: the split is never moved automatically, the accountant redistributes it
+  async consolidationWeights() {
+    const items = await require('../tripConsolidation').weightDrift();
+    return result('consolidationWeights', 'warn', 'أوزان رحلات بوليصة تغيّرت بعد توزيع فاتورتها',
+      'نُقلت طرود أو تغيّرت أوزانها بعد ترحيل الفاتورة الموزَّعة على رحلات البوليصة. «أعد التوزيع» يرحّل قيداً صغيراً ينقل الفرق بين الرحلات؛ مستحق الناقل لا يتغيّر.', items);
+  },
+
   // 19. Entry numbers have no gaps
   async numbering() {
     const rows = await JournalEntry.aggregate([{ $project: { number: 1 } }]);
@@ -584,7 +592,8 @@ const latest = async () => {
   // Refresh views whose scope depends on current settings rather than showing
   // yesterday's threshold and candidates from the saved daily snapshot.
   if (report) {
-    const dynamicKeys = ['purchases', 'writeOffCandidates', 'purchaseDebtGap'];
+    // consolidationWeights is cheap (only split bills) and must clear at once after a redistribute
+    const dynamicKeys = ['purchases', 'writeOffCandidates', 'purchaseDebtGap', 'consolidationWeights'];
     const fresh = (await runChecks({ only: dynamicKeys })).results;
     report.results = (report.results || []).filter(row => !dynamicKeys.includes(row.key)).concat(fresh);
     report.errorCount = report.results.filter(row => row.severity === 'error' && row.count > 0).length;
@@ -594,24 +603,47 @@ const latest = async () => {
   return report;
 };
 
-// Runs one check again and puts its result in the latest stored report (after a mark is added or
-// taken back), so the list changes at once without running every check
-async function refreshCheck(key) {
-  const report = await latest();
-  if (!report || !CHECKS[key]) return runAndStore();
-  const fresh = (await runChecks({ only: [key] })).results[0];
-  const results = report.results.map((r) => (r.key === key ? fresh : r));
+// The stored report (no check re-run) and its totals once a result in it changed
+const storedReport = async () => {
+  const report = await Reconciliation.findOne({}).sort({ day: -1 }).lean();
+  (report?.results || []).forEach((r) => (r.items || []).forEach((item) => { if (!item.ref) item.ref = refOf(item); }));
+  return report;
+};
+const saveResults = async (report, results) => {
   const found = results.filter((r) => r.count > 0);
   const patch = { results, errorCount: found.filter((r) => r.severity === 'error').length, warningCount: found.filter((r) => r.severity === 'warn').length };
   await Reconciliation.updateOne({ _id: report._id }, { $set: patch });
   return { ...report, ...patch };
+};
+
+// Runs one check again and puts its result in the stored report (after a mark is taken back:
+// the item is not in the stored list any more, so only the check can bring it back)
+async function refreshCheck(key) {
+  const report = await storedReport();
+  if (!report || !CHECKS[key]) return runAndStore();
+  const fresh = (await runChecks({ only: [key] })).results[0];
+  return saveResults(report, report.results.map((r) => (r.key === key ? fresh : r)));
 }
+
+// A marked item leaves the stored list (and the list with the orders before the migration day)
+// without running any check: on the live data the order checks take seconds each and the mark
+// hit Heroku's 30 s limit (2026-11-30). The next run counts the mark from ReviewedItem anyway.
+const withoutRef = (row, ref) => {
+  if (!row || row.severity === 'error') return row;
+  const items = row.items || [];
+  const kept = items.filter((item) => (item.ref || refOf(item)) !== ref);
+  const gone = items.length - kept.length;
+  const next = gone ? { ...row, items: kept, count: Math.max(0, (row.count || 0) - gone), reviewedCount: (row.reviewedCount || 0) + gone } : row;
+  return row.includingHistorical ? { ...next, includingHistorical: withoutRef(row.includingHistorical, ref) } : next;
+};
 
 async function markReviewed({ check, ref, label, note }, user) {
   if (!CHECKS[check]) throw Object.assign(new Error('فحص غير معروف'), { statusCode: 400 });
   if (!ref) throw Object.assign(new Error('البند غير محدد'), { statusCode: 400 });
   await ReviewedItem.updateOne({ check, ref }, { $set: { label: label || ref, note: note || '', by: user?._id } }, { upsert: true });
-  return refreshCheck(check);
+  const report = await storedReport();
+  if (!report) return runAndStore();
+  return saveResults(report, report.results.map((r) => (r.key === check ? withoutRef(r, ref) : r)));
 }
 
 async function unmarkReviewed(id) {

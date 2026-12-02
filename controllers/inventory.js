@@ -119,6 +119,8 @@ module.exports.getInventory = async (req, res, next) => {
               { 'orders.paymentList._id': { $in: livePackages.map((p) => p.id) } },
             ] : [
               { voyage: pattern },
+              { billOfLading: pattern },
+              { containerNumber: pattern },
             ],
           }
         },
@@ -407,6 +409,16 @@ module.exports.getFlights = async (req, res, next) => {
 };
 
 
+// Bill of lading and container number, trimmed; the container belongs to sea trips only
+const shippingDocuments = (input, shippingType, { clear = false } = {}) => {
+  const out = {};
+  if (input.billOfLading !== undefined) out.billOfLading = String(input.billOfLading || '').trim();
+  if (shippingType !== 'sea') {
+    if (clear) out.containerNumber = null;
+  } else if (input.containerNumber !== undefined) out.containerNumber = String(input.containerNumber || '').trim();
+  return out;
+};
+
 module.exports.createInventory = async (req, res, next) => {
   let uploadedAttachments = [];
   let attachmentsCommitted = false;
@@ -453,6 +465,7 @@ module.exports.createInventory = async (req, res, next) => {
         inventoryType,
         shippingType,
         ...sea,
+        ...shippingDocuments(req.body, shippingType),
         note,
         costPrice,
         odoReferenceCode: odoCode
@@ -527,6 +540,9 @@ module.exports.deleteInventory = async (req, res, next) => {
       const existing = await Inventory.findById(id).select('inventoryType orders.paymentList._id expenses').lean().session(session);
       if (!existing) throw new ErrorHandler(404, errorMessages.INVENTORY_NOT_FOUND);
       // A trip with costs or packages is never deleted: its accounting history would be lost
+      if (await Inventory.exists({ _id: id, consolidationId: { $ne: null } }).session(session)) {
+        throw new ErrorHandler(400, 'الرحلة مربوطة ببوليصة مجمّعة؛ افصلها أولاً');
+      }
       const blockers = await tripDeletionBlockers(existing, { session });
       if (blockers.length) throw new ErrorHandler(400, `This trip cannot be deleted: ${blockers.join('; ')}.`);
       const inventory = await Inventory.findByIdAndDelete(id, { session });
@@ -950,6 +966,15 @@ module.exports.updateInventory = async (req, res, next) => {
         throw new ErrorHandler(400, 'Sequence details and attachments must be changed using their dedicated actions.');
       }
       Object.assign(update, require('../utils/tripSeaType').seaFields(update, currentInventory));
+      // A trip shipped under one bill of lading with others is linked and unlinked from that link
+      if (update.consolidationId !== undefined) throw new ErrorHandler(400, 'ربط الرحلة ببوليصة مجمّعة يتم من لوحة البوليصة المجمّعة');
+      const shippingType = update.shippingType || currentInventory.shippingType;
+      if (currentInventory.consolidationId && shippingType !== currentInventory.shippingType) {
+        throw new ErrorHandler(400, 'الرحلة مربوطة ببوليصة مجمّعة؛ افصلها قبل تغيير نوع الشحن');
+      }
+      delete update.billOfLading;
+      delete update.containerNumber;
+      Object.assign(update, shippingDocuments(req.body, shippingType, { clear: !!currentInventory.containerNumber || req.body.containerNumber !== undefined }));
       // Package membership uses the dedicated add/remove operations.
       if (update.orders !== undefined) throw new ErrorHandler(400, 'Use package add/remove actions to change trip packages');
 

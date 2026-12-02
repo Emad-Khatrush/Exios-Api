@@ -72,6 +72,9 @@ const billLineSchema = new Schema({
   orderId: { type: Schema.Types.ObjectId, ref: 'Order' },
   packageId: { type: Schema.Types.ObjectId },
   tripId: { type: Schema.Types.ObjectId, ref: 'Inventory' },
+  // A trip line produced by splitting one carrier invoice over trips shipped under one bill of
+  // lading (models/tripConsolidation.js); its trip must belong to that consolidation
+  consolidationId: { type: Schema.Types.ObjectId, ref: 'TripConsolidation' },
   // A trip's cost by kind, for the trip report (spec v8): shipping, customs, clearance, transport, other
   costCategory: { type: String, enum: ['shipping', 'customs', 'clearance', 'transport', 'other', null] },
   // expense: the expense account; asset: the fixed asset account (1501xx)
@@ -107,6 +110,16 @@ const SupplierBill = mongoose.model('AccountingSupplierBill', withLifecycle({
   currency: { type: String, required: true },
   rate: Number,
   lines: { type: [billLineSchema], required: true },
+  // The invoice split over a bill-of-lading consolidation: the trips' weights the server saw when
+  // posting (and after each redistribute); the exceptions report compares them with today's
+  consolidation: {
+    type: new Schema({
+      consolidationId: { type: Schema.Types.ObjectId, ref: 'TripConsolidation' },
+      weights: [{ _id: false, tripId: { type: Schema.Types.ObjectId, ref: 'Inventory' }, weight: Number }],
+      at: Date,
+    }, { _id: false }),
+    default: undefined,
+  },
   total: Number,
   totalUsd: Number,
   alipayValuationUsd: Number,
@@ -184,6 +197,26 @@ const SupplierReceipt = mongoose.model('AccountingSupplierReceipt', withLifecycl
   // USD cents settling each credit note; the rest goes on the vendor's advance balance
   allocations: [{ _id: false, billId: { type: Schema.Types.ObjectId, ref: 'AccountingSupplierBill' }, amountUsd: Number }],
   advanceUsd: { type: Number, default: 0 },
+}));
+
+// A service done for a supplier (owner 2026-12-02: a transfer, a purchase, a clearance... anything),
+// paid from the money the supplier handed us (his balance with us, from «استلام من مورد»): what we
+// pay out for him leaves one of our banks (optional), and our fee is revenue on the account chosen.
+// A bank fee on the payment is our expense.
+const SupplierService = mongoose.model('AccountingSupplierService', withLifecycle({
+  vendorId: { type: Schema.Types.ObjectId, ref: 'AccountingVendor', required: true },
+  day: { type: String, required: true },
+  serviceName: { type: String, trim: true },
+  revenueAccountId: { type: Schema.Types.ObjectId, ref: 'AccountingAccount' },
+  fromAccountId: { type: Schema.Types.ObjectId, ref: 'AccountingAccount' },
+  currency: String,
+  // What was paid out and the bank fee in the paying account's currency; the commission in dollars
+  amount: Number,
+  bankFee: { type: Number, default: 0 },
+  rate: Number,
+  commissionUsd: { type: Number, default: 0 },
+  transferUsd: Number,
+  bankFeeUsd: { type: Number, default: 0 },
 }));
 
 // Writing off what a customer still owes on a delivered package or a purchase invoice (spec 19.7):
@@ -536,6 +569,7 @@ module.exports = {
   SupplierBill,
   SupplierPayment,
   SupplierReceipt,
+  SupplierService,
   ClaimWriteOff,
   YuanPurchase,
   CustomerRefund,

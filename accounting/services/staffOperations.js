@@ -160,7 +160,7 @@ async function custodyOptions(user) {
 
 // One cost line on a trip or an order: paid on the spot from a box (in that box's currency), or
 // owed to the supplier (paid later from Supplier payments)
-async function addCost(target, targetId, input, req) {
+async function addCost(target, targetId, input, req, sharedLines) {
   const user = req.user;
   const day = dayOf(input.day);
   await assertOpenPeriod(user, day);
@@ -187,7 +187,7 @@ async function addCost(target, targetId, input, req) {
       vendorId, withoutVendor: input.withoutVendor, day, currency, rate, idempotencyKey: input.idempotencyKey || undefined,
     duplicateDecision: input.duplicateDecision, duplicateReason: input.duplicateReason, duplicateFingerprint: input.duplicateFingerprint,
     paidImmediatelyFrom: payFrom?._id, ...(custodyHolder && { employeeId: custodyHolder.employeeId }), note: input.note, enteredFrom: target,
-    lines: [{
+    lines: sharedLines || [{
       description: String(input.description || '').trim() || label, amount, target, [target === 'trip' ? 'tripId' : 'orderId']: targetId,
       // A trip's cost by kind (spec v8): customs is a cost of the trip itself, shared by weight
       ...(target === 'trip' && ['shipping', 'customs', 'clearance', 'transport', 'other'].includes(input.costCategory) && { costCategory: input.costCategory }),
@@ -451,8 +451,66 @@ async function setStaffOffice(userId, office) {
   return { userId, office: office || null };
 }
 
+// ---- Shared costs of a bill of lading (owner 2026-12-02) ----
+// One cost (the carrier's invoice, clearance...) over the trips linked to a بوليصة مجمّعة: split by
+// the trips' weight, or by shares typed by hand, over all the trips or only the chosen ones. One
+// supplier bill, a line per trip, so each trip's cost and its packages' share follow.
+const COST_CATEGORIES = ['shipping', 'customs', 'clearance', 'transport', 'other'];
+const cents = (value) => Math.round(Number(value || 0) * 100);
+
+const consolidationSplit = (id, amount, tripIds) => require('./tripConsolidation').split(id, amount, tripIds);
+
+async function addConsolidationCost(id, input, req) {
+  const consolidations = require('./tripConsolidation');
+  const consolidation = await consolidations.loadConsolidation(id);
+  const amount = Number(input.amount);
+  if (!Number.isFinite(amount) || !(amount > 0)) throw fail('المبلغ يجب أن يكون أكبر من صفر');
+  if (input.withoutVendor && !input.payFromAccountId) throw fail('غير المدفوع يبقى ديناً على مورد: اختر المورد أو اختر من أين دُفع');
+  const members = new Set(consolidation.tripIds.map(String));
+  let parts;
+  if (Array.isArray(input.shares) && input.shares.length) {
+    if (input.shares.some((share) => !members.has(String(share.tripId)))) throw fail('رحلة ليست من رحلات البوليصة المجمّعة');
+    if (input.shares.some((share) => !Number.isFinite(Number(share.amount)) || Number(share.amount) < 0)) throw fail('حصة رحلة غير صالحة');
+    if (input.shares.reduce((sum, share) => sum + cents(share.amount), 0) !== cents(amount)) throw fail('مجموع حصص الرحلات يجب أن يساوي المبلغ');
+    parts = input.shares.map((share) => ({ tripId: String(share.tripId), amount: cents(share.amount) / 100 }));
+  } else {
+    const split = await consolidationSplit(id, amount, input.tripIds);
+    if (!split.trips.some((trip) => trip.ratio > 0)) throw fail('لا وزن للرحلات المختارة: اكتب حصة كل رحلة بيدك');
+    parts = split.trips.map((trip) => ({ tripId: String(trip.tripId), amount: trip.amount }));
+  }
+  parts = parts.filter((part) => part.amount > 0);
+  if (!parts.length) throw fail('لا رحلة عليها مبلغ');
+  const description = String(input.description || '').trim() || `مصروف مشترك للبوليصة ${consolidation.billOfLading || ''}`.trim();
+  const costCategory = COST_CATEGORIES.includes(input.costCategory) ? input.costCategory : undefined;
+  const lines = parts.map((part) => ({
+    description, amount: part.amount, target: 'trip', tripId: part.tripId, consolidationId: consolidation._id, ...(costCategory && { costCategory }),
+  }));
+  return addCost('trip', null, { ...input, withoutVendor: !!input.withoutVendor }, req, lines);
+}
+
+// The panel's list: each shared cost with each trip's share, and what each trip carries in all
+async function consolidationCosts(id) {
+  const consolidations = require('./tripConsolidation');
+  const consolidation = await consolidations.loadConsolidation(id);
+  const trips = await consolidations.tripSummaries(consolidation.tripIds);
+  const voyages = new Map(trips.map((trip) => [String(trip._id), trip.voyage]));
+  const views = await billsOn('consolidationId', id);
+  const raw = new Map((await SupplierBill.find({ _id: { $in: views.map((v) => v._id) } }).select('lines').lean()).map((b) => [String(b._id), b]));
+  const totals = new Map(trips.map((trip) => [String(trip._id), 0]));
+  const bills = views.map((view) => {
+    const shares = raw.get(String(view._id)).lines.filter((line) => String(line.consolidationId || '') === String(id))
+      .map((line) => ({ tripId: line.tripId, voyage: voyages.get(String(line.tripId)) || '', amount: line.amount, usd: line.usd || 0 })); // usd in cents, as the ledger keeps it
+    if (view.status === 'posted') shares.forEach((share) => totals.set(String(share.tripId), (totals.get(String(share.tripId)) || 0) + share.usd));
+    return { ...view, total: view.amount, shares };
+  });
+  return {
+    consolidationId: consolidation._id, billOfLading: consolidation.billOfLading || '', locked: await consolidations.isLocked(id), trips, bills,
+    totals: trips.map((trip) => ({ tripId: trip._id, voyage: trip.voyage, usd: (totals.get(String(trip._id)) || 0) / 100 })),
+  };
+}
+
 module.exports = {
   options, createVendor, tripCosts, orderCosts, addTripCost, addOrderCost, cancelOwnBill,
   officeExpenseOptions, officeExpenseTrips, myExpenses, createOfficeExpense, createCustodyExpenseFor, custodyOptions, updateOfficeExpense, deleteOfficeExpense, reviewOfficeExpenses,
-  staffOffices, setStaffOffice, staffProfile,
+  staffOffices, setStaffOffice, staffProfile, consolidationSplit, addConsolidationCost, consolidationCosts,
 };

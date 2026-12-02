@@ -325,6 +325,7 @@ const LISTS = {
   'customer-refunds': { Model: docs.CustomerRefund, populate: [{ path: 'partnerId', select: 'firstName lastName customerId' }, { path: 'orderId', select: 'orderId' }, { path: 'accountId', select: 'code name currency' }] },
   'yuan-purchases': { Model: docs.YuanPurchase, populate: [{ path: 'vendorId', select: 'name' }, { path: 'fromAccountId', select: 'code name currency' }, { path: 'toAccountId', select: 'code name' }] },
   'write-offs': { Model: docs.ClaimWriteOff, populate: [{ path: 'partnerId', select: 'firstName lastName customerId' }, { path: 'orderId', select: 'orderId' }] },
+  'vendor-services': { Model: docs.SupplierService, populate: [{ path: 'vendorId', select: 'name' }, { path: 'fromAccountId', select: 'code name currency' }, { path: 'revenueAccountId', select: 'code name' }] },
   receipts: { Model: docs.SupplierReceipt, populate: [{ path: 'vendorId', select: 'name' }, { path: 'toAccountId', select: 'code name currency' }, { path: 'allocations.billId', select: 'number' }] },
   transfers: { Model: docs.TreasuryTransfer, populate: [{ path: 'fromAccountId', select: 'code name currency' }, { path: 'toAccountId', select: 'code name currency' }, { path: 'feesFromAccountId', select: 'code name currency' }, { path: 'employeeId', select: 'firstName lastName' }] },
   'cash-counts': { Model: docs.CashCount, populate: [{ path: 'accountId', select: 'code name currency' }] },
@@ -356,6 +357,9 @@ const CREATORS = {
   payments: require('../services/posting/statementTwins').guarded(payables.createPayment,
     input => input.fromAdvance || !input.fromAccountId ? null : { accountId: input.fromAccountId, amount: -Number(input.amount) }),
   receipts: payables.createReceipt,
+  // A service for a supplier (owner 2026-12-02): what it paid out is tied to its statement line like a payment
+  'vendor-services': require('../services/posting/statementTwins').guarded(require('../services/posting/vendorServices').createService,
+    input => (input.fromAccountId && Number(input.amount) > 0 ? { accountId: input.fromAccountId, amount: -Number(input.amount) } : null)),
   'customer-refunds': (input, context) => require('../services/posting/customerRefund').createCustomerRefund(input, context),
   'yuan-purchases': (input, context) => require('../services/posting/alipay').createYuanPurchase(input, context),
   'write-offs': (input, context) => require('../services/posting/writeOff').createWriteOff(input, context),

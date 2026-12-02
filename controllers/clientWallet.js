@@ -36,7 +36,8 @@ function kindOf(row) {
 // - a wallet movement: + or −, as on the admin's statement
 // - a debt (an invoice left on credit): − its first amount, on the day it was created
 // - a payment on a debt (from the wallet, in cash, or with an order's payment): + what it took off
-//   the debt, in the debt's currency. Paid from the wallet, the wallet's − and this + cancel out.
+//   the debt, in the debt's currency. Paid from the wallet (same currency): one line that does not
+//   move the balance ('walletDebtPayment', direction 'none') instead of the wallet's − and this +
 // - a debt closed by hand: + the remainder written off
 // The last balance is then wallet − open debts, the net the page shows. The wallet's part starts
 // from the balance before its first movement ever recorded, the same way the admin's statement does
@@ -66,7 +67,10 @@ async function debtLinesOf(userId, currency) {
         : Number(payment.amount || 0);
       if (!(inDebtCurrency > 0)) return;
       lines.push({ id: `P${payment._id || `${debt._id}-${i}`}`, at: payment.createdAt || debt.createdAt, description: `${payment.paymentType === 'points' ? 'سداد المتبقي بالنقاط' : 'سداد المتبقي'}${order}`,
-        amount: round2(inDebtCurrency), direction: 'in', kind: 'debtPayment' });
+        amount: round2(inDebtCurrency), direction: 'in', kind: 'debtPayment',
+        // Kept to find the wallet line that paid it (movementsOf), never sent
+        walletPayment: payment.paymentType === 'points' || (payment.currency && payment.currency !== debt.currency)
+          ? null : { statementId: payment.statementId ? String(payment.statementId) : null, order } });
     });
     const writtenOff = Number(debt.manualClosure?.writtenOffAmount || 0);
     if (writtenOff > 0) {
@@ -76,6 +80,9 @@ async function debtLinesOf(userId, currency) {
   }
   return lines;
 }
+
+// What a line does to the balance: a debt paid from the wallet ('none') nothing
+const effect = (line) => (line.direction === 'none' ? 0 : (line.direction === 'out' ? -1 : 1) * line.amount);
 
 async function movementsOf(userId, currency) {
   const [rows, debtLines] = await Promise.all([
@@ -96,10 +103,31 @@ async function movementsOf(userId, currency) {
     direction: row.calculationType === '-' ? 'out' : 'in',
     kind: kindOf(row),
   }));
-  return [...walletLines, ...debtLines]
+  // A debt paid from the wallet (owner 2026-12-02): one operation, saved twice (the wallet's − and
+  // the debt's +). Shown apart, the balance dipped as if owed again and came back; shown as one line
+  // it does not move the net (direction 'none'). Matched by the line the payment points at, or for
+  // older payments that kept none, by a wallet payment of the same amount within five minutes.
+  const walletPays = walletLines.filter((line, index) => line.kind === 'payment' && rows[index].paymentType === 'wallet');
+  const used = new Set();
+  const NEAR = 5 * 60 * 1000;
+  for (const line of debtLines) {
+    if (line.kind !== 'debtPayment' || !line.walletPayment) continue;
+    const same = (pay) => !used.has(pay.id) && pay.amount === line.amount;
+    const { statementId, order } = line.walletPayment;
+    const match = statementId
+      ? walletPays.find((pay) => pay.id === statementId && same(pay))
+      : walletPays.find((pay) => same(pay) && Math.abs(new Date(pay.at) - new Date(line.at)) <= NEAR);
+    if (!match) continue;
+    used.add(match.id);
+    Object.assign(line, {
+      kind: 'walletDebtPayment', direction: 'none', description: `سداد المتبقي من رصيد المحفظة${order}`,
+      at: new Date(match.at) < new Date(line.at) ? match.at : line.at,
+    });
+  }
+  return [...walletLines.filter((line) => !used.has(line.id)), ...debtLines.map(({ walletPayment, ...line }) => line)]
     .sort((a, b) => (new Date(a.at) - new Date(b.at)) || String(a.id).localeCompare(String(b.id)))
     .map((line) => {
-      running = round2(running + (line.direction === 'out' ? -1 : 1) * line.amount);
+      running = round2(running + effect(line));
       return { ...line, balance: running };
     });
 }
@@ -198,7 +226,7 @@ module.exports.summary = handle(async (req) => {
 // - nothing: every line, as the app before this asked
 const MAX_PAGE = 100;
 function partOf(lines, query = {}) {
-  const start = lines.length ? round2(lines[0].balance - (lines[0].direction === 'out' ? -1 : 1) * lines[0].amount) : 0;
+  const start = lines.length ? round2(lines[0].balance - effect(lines[0])) : 0;
   const instant = (value) => {
     if (!value) return null;
     const date = new Date(String(value));

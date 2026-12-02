@@ -52,6 +52,12 @@ const inventorySchema = new Schema({
   arrivalDate: {
     type: Date,
   },
+  // The carrier's bill of lading / air waybill number (optional, searchable)
+  billOfLading: { type: String, trim: true },
+  // Sea trips only (cleared for any other type)
+  containerNumber: { type: String, trim: true },
+  // Set when the trip shipped under one bill of lading with other trips (models/tripConsolidation.js)
+  consolidationId: { type: Schema.Types.ObjectId, ref: 'TripConsolidation', default: null },
   voyageAmount: Number,
   costPrice: Number,
   voyageCurrency: {

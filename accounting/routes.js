@@ -281,6 +281,13 @@ router.post('/bills/:id/edit-preview', P.purchases, handle(async (req, res) => r
 router.post('/bills/:id/edit-posted', P.purchases, handle(async (req, res) => res.json(await reviewTx(session =>
   require('./services/billFinancialEdit').apply(req.params.id, req.body || {}, { session, req })))));
 router.post('/bills/:id/post', P.purchases, documents.postDraftBill);
+// One carrier invoice for trips shipped under one bill of lading: its split by weight, and the
+// correction entry when the trips' weights changed after the bill was posted. The lookup of a
+// trip's consolidation is repeated here: the accountant entering the bill may lack trip permission.
+router.get('/trip-consolidations', P.purchases, require('../controllers/tripConsolidations').list);
+router.get('/trip-consolidations/:id/split', P.purchases, handle(async (req, res) => res.json(await require('./services/tripConsolidation').split(req.params.id, req.query.amount))));
+router.post('/trip-consolidations/:id/redistribute', P.purchases, handle(async (req, res) => res.json(await reviewTx(session =>
+  require('./services/tripConsolidation').redistribute(req.params.id, req.body || {}, { session, req })))));
 // A reminder on the bill, any time (also after posting): no entry, nothing in the books changes
 router.put('/bills/:id/reminder', can('purchases', 'payments'), documents.setBillReminder);
 
@@ -288,12 +295,12 @@ router.put('/bills/:id/reminder', can('purchases', 'payments'), documents.setBil
 router.post('/payments/batch-trial', P.payments, (req, res, next) => req.body?.excessPurpose === 'alipay' ? P.treasury(req, res, next) : next(),
   handle(async (req, res) => res.status(201).json(await require('./services/transaction').runInTransaction((session) =>
     require('./services/posting/batchPaymentTrial').createBatchPayment(req.body || {}, { session, req })))));
-const DOCUMENT_KINDS = { payments: 'payments', receipts: 'payments', 'yuan-purchases': 'treasury', 'customer-refunds': 'treasury', 'write-offs': 'entries', transfers: 'treasury', 'cash-counts': 'treasury', salaries: 'payroll', equity: 'assets', nettings: 'assets' };
+const DOCUMENT_KINDS = { payments: 'payments', receipts: 'payments', 'vendor-services': 'payments', 'yuan-purchases': 'treasury', 'customer-refunds': 'treasury', 'write-offs': 'entries', transfers: 'treasury', 'cash-counts': 'treasury', salaries: 'payroll', equity: 'assets', nettings: 'assets' };
 Object.entries(DOCUMENT_KINDS).forEach(([kind, permission]) => {
   router.route(`/${kind}`).get(can(permission), documents.listDocuments(kind)).post(can(permission), documents.createDocument(kind));
 });
 const MODEL_PERMISSIONS = {
-  AccountingSupplierBill: 'purchases', AccountingSupplierPayment: 'payments', AccountingSupplierReceipt: 'payments', AccountingYuanPurchase: 'treasury', AccountingCustomerRefund: 'treasury', AccountingPaymentReturn: 'treasury', AccountingClaimWriteOff: 'entries', AccountingTreasuryTransfer: 'treasury', AccountingCashCount: 'treasury',
+  AccountingSupplierBill: 'purchases', AccountingSupplierPayment: 'payments', AccountingSupplierReceipt: 'payments', AccountingSupplierService: 'payments', AccountingYuanPurchase: 'treasury', AccountingCustomerRefund: 'treasury', AccountingPaymentReturn: 'treasury', AccountingClaimWriteOff: 'entries', AccountingTreasuryTransfer: 'treasury', AccountingCashCount: 'treasury',
   AccountingSalaryPayment: 'payroll', AccountingFixedAsset: 'assets', AccountingPrepaidExpense: 'assets', AccountingEquityTransaction: 'assets', AccountingNetting: 'assets',
 };
 const byModel = (req, res, next) => can(MODEL_PERMISSIONS[req.params.model] || 'setup')(req, res, next);

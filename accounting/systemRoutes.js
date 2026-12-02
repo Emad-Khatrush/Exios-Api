@@ -86,6 +86,12 @@ router.get('/acc/custody-options', STAFF, handle(async (req, res) => res.json(aw
 router.route('/acc/trips/:tripId/costs')
   .get(STAFF, handle(async (req, res) => res.json(await staff.tripCosts(req.params.tripId))))
   .post(STAFF, handle(async (req, res) => res.json(await staff.addTripCost(req.params.tripId, req.body || {}, req))));
+// Shared costs of a bill of lading (owner 2026-12-02), from the trip page's consolidation panel
+const tripIdsOf = (value) => (Array.isArray(value) ? value : String(value || '').split(',')).map((id) => String(id).trim()).filter(Boolean);
+router.get('/acc/consolidations/:id/split', STAFF, handle(async (req, res) => res.json(await staff.consolidationSplit(req.params.id, req.query.amount, tripIdsOf(req.query.tripIds)))));
+router.route('/acc/consolidations/:id/costs')
+  .get(STAFF, handle(async (req, res) => res.json(await staff.consolidationCosts(req.params.id))))
+  .post(STAFF, handle(async (req, res) => res.json(await staff.addConsolidationCost(req.params.id, req.body || {}, req))));
 router.route('/acc/orders/:orderId/costs')
   .get(STAFF, handle(async (req, res) => res.json(await staff.orderCosts(req.params.orderId))))
   .post(STAFF, handle(async (req, res) => res.json(await staff.addOrderCost(req.params.orderId, req.body || {}, req))));

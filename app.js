@@ -711,6 +711,8 @@ app.use('/api', settings);
 app.use('/api', notifications);
 app.use('/api', balances);
 app.use('/api', inventory);
+app.use('/api', require('./routes/tripConsolidations'));
+app.use('/api', require('./routes/shipmentImports'));
 app.use('/api', wallet);
 app.use('/api', marketing);
 app.use('/api', popupAds);
@@ -759,15 +761,25 @@ app.post('/api/whatsapp/reset', protect, isAdmin, async (req, res) => {
 // to "You need to scan QR"; the other message is shown to the user as-is.
 function requireWhatsApp(req, res, next) {
   if (client && isWhatsAppReady) return next();
-  const message = whatsappStatus.state === 'stopped-memory'
+  return res.status(503).json({ success: false, message: whatsappNotReadyMessage() });
+}
+
+function whatsappNotReadyMessage() {
+  return whatsappStatus.state === 'stopped-memory'
     ? 'WhatsApp is stopped: it needs more memory than this server has. Ask the admin.'
     : whatsappStatus.state === 'disabled'
       ? 'WhatsApp is turned off on this server.'
       : qrCodeData
         ? 'whatsup-auth-not-found'
         : 'WhatsApp is connecting, please try again in a few minutes.';
-  return res.status(503).json({ success: false, message });
 }
+
+// The same client for the shipment import's message queue (owner 2026-12-01)
+require('./utils/whatsappGateway').register({
+  isReady: () => !!client && isWhatsAppReady,
+  send: (phone, text) => sendMessage(client, validatePhoneNumber(phone), text),
+  notReadyReason: whatsappNotReadyMessage,
+});
 
 // Sending from the company's WhatsApp number is for signed-in staff only, never customers or
 // anonymous callers. Used with `protect` before it.

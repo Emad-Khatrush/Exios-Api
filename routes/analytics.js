@@ -23,6 +23,8 @@ router.route('/analytics/visits')
 router.post('/client/app/ping', protect, isClient, appUsage.ping);
 router.get('/user/:id/app', protect, anyStaff(allowAdminsAndEmployee), appUsage.customer);
 router.get('/analytics/app', protect, allow(['analytics'], isAdmin), appUsage.summary);
+// The latest notifications sent to customers' phones, automatic and by hand (owner 2026-12-02)
+router.get('/analytics/app/notifications', protect, allow(['analytics'], isAdmin), require('../controllers/pushNotifications').list);
 
 // Customer and sales analyses (owner 2026-11-27): their own permission, off for staff until given;
 // staff not configured yet are refused (no legacy guard), admins and owners pass

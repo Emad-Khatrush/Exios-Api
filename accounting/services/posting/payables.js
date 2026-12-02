@@ -172,8 +172,11 @@ async function validateBillInput(input, session, { readOnly = false } = {}) {
     }
   }
 
+  // A split carrier invoice: its lines' trips must be those of the bill-of-lading consolidation
+  await require('../tripConsolidation').validateBillConsolidation(input, { session });
+
   if (input.paidBeforeCount) {
-    const { settings, count } = await require('../config').getConfig();
+    const { settings, count }= await require('../config').getConfig();
     if (!settings?.cutoffAt) throw fail('«دُفع قبل يوم الجرد» بعد اعتماد الترحيل التاريخي فقط؛ قبله أدخل المصروف عادياً ويدخل في التشغيل التجريبي');
     const countDay = count?.day || require('../dates').toDay(settings.cutoffAt);
     if (input.day > countDay) throw fail(`«دُفع قبل يوم الجرد» لمصروف بتاريخ ${countDay} أو قبله`);
@@ -343,6 +346,8 @@ async function postBill(bill, { session, user, sync, correctionKey, embeddedPaid
   }, { session, user });
   await rates.lock();
 
+  // The trips' weights at posting, worked out here (never the client's)
+  await require('../tripConsolidation').snapshot(bill, { session });
   bill.total = bill.lines.reduce((sum, line) => sum + Number(line.amount), 0);
   bill.totalUsd = totalUsd;
   bill.payableAccountId = payable._id;
@@ -377,7 +382,7 @@ async function postBill(bill, { session, user, sync, correctionKey, embeddedPaid
   return bill;
 }
 
-const BILL_FIELDS = ['duplicateDecision', 'duplicateReason', 'duplicateFingerprint', 'vendorRefKind', 'vendorId', 'vendorRef', 'day', 'currency', 'rate', 'lines', 'isCreditNote', 'originalBillId', 'paidImmediatelyFrom', 'employeeId', 'note', 'attachments', 'isQuickExpense', 'isHistorical', 'migrationRunId', 'officeExpense', 'office', 'expenseTypeId', 'enteredFrom', 'replaces', 'paidBeforeCount'];
+const BILL_FIELDS = ['duplicateDecision', 'duplicateReason', 'duplicateFingerprint', 'vendorRefKind', 'vendorId', 'vendorRef', 'day', 'currency', 'rate', 'lines', 'isCreditNote', 'originalBillId', 'paidImmediatelyFrom', 'employeeId', 'note', 'attachments', 'isQuickExpense', 'isHistorical', 'migrationRunId', 'officeExpense', 'office', 'expenseTypeId', 'enteredFrom', 'replaces', 'paidBeforeCount', 'consolidation'];
 
 // `sync` carries the historical replay's context (as-of view of orders) to the order/trip sync
 async function createBill(input, { session, req, asDraft = false, sync }) {
@@ -683,6 +688,6 @@ async function createReceipt(input, { session, req, user }) {
 }
 
 module.exports = {
-  createReceipt, carriedValue, postBill,
+  createReceipt, carriedValue, postBill, payableAccountFor,
   syncBillTargets, apBalance, billKey, advanceKey, lockBillAllocation, createBill, updateDraftBill, postDraftBill, deleteDraftBill, createPayment, validateBillInput,
 };

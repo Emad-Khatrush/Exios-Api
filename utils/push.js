@@ -47,18 +47,37 @@ const DEAD = ['messaging/registration-token-not-registered', 'messaging/invalid-
  *   url: the page of the client app the tap opens; tag: a newer notification with the same tag
  *   replaces the older one on the phone instead of stacking.
  */
-async function sendToUsers(userIds, message) {
+// `log` (optional): how the send is logged (models/pushLog.js): kind 'manual' and who sent it for
+// marketing's own notifications, the audience it was chosen by. Every send is logged.
+async function sendToUsers(userIds, message, log = {}) {
   await inbox.saveForUsers(userIds, message);
-  if (!getMessaging() || !userIds?.length) return { sent: 0 };
-  return sendTo({ user: { $in: userIds } }, message);
+  const customers = new Set((userIds || []).filter(Boolean).map(String)).size;
+  const result = !getMessaging() || !customers ? { sent: 0, devices: 0 } : await sendTo({ user: { $in: userIds } }, message);
+  await logSend(message, result, { audience: { type: 'users' }, customers, ...log });
+  return result;
 }
 
 // Every device that turned notifications on (an announcement from the office). Never throws.
 // Saved once for every customer's notifications page first.
-async function sendToAll(message) {
+async function sendToAll(message, log = {}) {
   await inbox.saveForAll(message);
-  if (!getMessaging()) return { sent: 0 };
-  return sendTo({}, message);
+  const result = getMessaging() ? await sendTo({}, message) : { sent: 0, devices: 0 };
+  await logSend(message, result, { audience: { type: 'all' }, ...log });
+  return result;
+}
+
+// Writes the log line of one send. Never throws: a log that can't be written never stops a notification.
+async function logSend({ title, body = '', url = '/home', tag = '' }, result, { kind = 'auto', audience, customers = 0, sentBy } = {}) {
+  try {
+    if (!title) return;
+    await require('../models/pushLog').create({
+      title: String(title).slice(0, 200), body: String(body || '').slice(0, 1000), url: String(url || '/home').slice(0, 300), tag: String(tag || '').slice(0, 100),
+      kind, audience, customers, sentBy, devices: result.devices || 0, sent: result.sent || 0, removed: result.removed || 0,
+      pushOff: !getMessaging(), error: result.error || '',
+    });
+  } catch (error) {
+    console.error('[push] log failed:', error.message);
+  }
 }
 
 async function sendTo(filter, { title, body, url = '/home', tag = '' }) {
@@ -66,7 +85,7 @@ async function sendTo(filter, { title, body, url = '/home', tag = '' }) {
   try {
     const rows = await PushToken.find(filter).select('token').lean();
     const tokens = [...new Set(rows.map((r) => r.token))];
-    if (!tokens.length) return { sent: 0 };
+    if (!tokens.length) return { sent: 0, devices: 0 };
 
     let sent = 0;
     const dead = [];
@@ -83,7 +102,7 @@ async function sendTo(filter, { title, body, url = '/home', tag = '' }) {
       res.responses.forEach((r, j) => { if (!r.success && DEAD.includes(r.error?.code)) dead.push(batch[j]); });
     }
     if (dead.length) await PushToken.deleteMany({ token: { $in: dead } });
-    return { sent, removed: dead.length };
+    return { sent, removed: dead.length, devices: tokens.length };
   } catch (error) {
     console.error('[push] send failed:', error.message);
     return { sent: 0, error: error.message };

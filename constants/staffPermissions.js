@@ -8,6 +8,8 @@ const PERMISSION_GROUPS = [
     label: 'الفواتير والطلبيات',
     permissions: [
       { key: 'invoices_create', label: 'إنشاء الفواتير وأرقام التتبع', hint: 'فاتورة جديدة، إضافة أرقام تتبع، رفع ملفات الطلبية' },
+      // Not in any staff type below: off until the owner ticks it for someone (owner, 2026-12-01)
+      { key: 'shipment_import', label: 'إدخال الشحنات من المخزن', hint: 'رفع ملف إكسل المخزن، مراجعة الطلبيات وصورها، إنشاؤها وإرسال رسائل الواتساب' },
       { key: 'invoices_edit', label: 'تعديل الفواتير والطرود', hint: 'تعديل الفاتورة وأصنافها وطرودها وحالتها وأنشطتها' },
       { key: 'invoices_payments', label: 'استلام دفعات الفواتير', hint: 'تسجيل دفعة على فاتورة أو خصمها من المحفظة' },
       { key: 'invoices_cancel', label: 'إلغاء الطلبيات والفواتير', hint: 'إلغاء طلبية أو فاتورة صادرة' },

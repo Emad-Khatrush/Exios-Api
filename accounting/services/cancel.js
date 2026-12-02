@@ -245,6 +245,8 @@ const RULES = {
     },
   },
   AccountingCashCount: { Model: docs.CashCount },
+  // A transfer for a supplier (owner 2026-12-02): its entry is reversed, the supplier has his balance again
+  AccountingSupplierService: { Model: docs.SupplierService },
   AccountingSalaryPayment: {
     Model: docs.SalaryPayment,
     async check(doc, { session }) { if (doc.structuredSalary || doc.paymentKind === 'commission') await require('./employees').lock(doc.employeeId, session); },
