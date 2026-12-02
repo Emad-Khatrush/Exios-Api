@@ -837,7 +837,9 @@ module.exports.closeDebtManually = async (req, res, next) => {
     const result = await runInTransaction(async (session) => {
       const existing = await Balance.findOne({ _id: id, balanceType: 'debt' }).session(session);
       if (!existing) throw new ErrorHandler(404, errorMessages.BALANCE_NOT_FOUND);
-      if (existing.order && existing.debtType !== 'general') {
+      // A delivery invoice's leftover is written off here: it carries its own package claim keys,
+      // and the invoice is settled with it (owner 2026-12-02)
+      if (existing.order && existing.debtType !== 'general' && !existing.deliveryInvoiceId) {
         throw new ErrorHandler(400, 'Order-linked debt is a reminder of its invoice claim; write it off from the customer invoice instead');
       }
       if (!['open', 'overdue'].includes(existing.status)) throw new ErrorHandler(400, errorMessages.BALANCE_NOT_CLOSABLE);
@@ -860,6 +862,7 @@ module.exports.closeDebtManually = async (req, res, next) => {
         await existing.save({ session });
         await emitAccountingEvent('balanceWriteOff', existing._id, {}, req.user, { session });
       }
+      if (existing.deliveryInvoiceId) await require('../utils/partialDelivery').refresh(existing.deliveryInvoiceId, session);
       return existing;
     });
     res.status(200).json(result);
