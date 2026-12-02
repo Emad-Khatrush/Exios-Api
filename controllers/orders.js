@@ -2146,6 +2146,16 @@ module.exports.getPaymentsOfOrder = async (req, res, next) => {
     const writeOffs = ObjectId.isValid(id) ? (await require('../accounting/models/documents').ClaimWriteOff.find({ orderId: id, status: 'posted' }).sort({ day: 1 }).lean())
       .map((w) => ({ _id: w._id, number: w.number, day: w.day, reason: w.reason, usd: Number(w.amountUsd || 0) / 100,
         kind: String(w.arKey).startsWith('PUR:') ? 'invoice' : 'receivedGoods', packageId: String(w.arKey).split(':')[2] || null })) : [];
+    // A delivery invoice's leftover closed by hand from its debt card is written off too (owner
+    // 2026-12-02); it is undone from the debt, not from here (fromDebt)
+    if (ObjectId.isValid(id)) {
+      const closed = await Balances.find({ order: id, deliveryInvoiceId: { $exists: true }, status: 'closed', 'manualClosure.writtenOffAmount': { $gt: 0 } })
+        .select('manualClosure deliveryPackageId').lean();
+      for (const debt of closed) {
+        writeOffs.push({ _id: debt._id, fromDebt: true, day: debt.manualClosure.closedAt ? new Date(debt.manualClosure.closedAt).toISOString().slice(0, 10) : null, reason: debt.manualClosure.note,
+          usd: Number(debt.manualClosure.writtenOffAmount), kind: 'receivedGoods', packageId: debt.deliveryPackageId ? String(debt.deliveryPackageId) : null });
+      }
+    }
 
     // Money given back from the invoice's payments to the wallet (posting/paymentReturn.js): the
     // order page takes it off what was paid
