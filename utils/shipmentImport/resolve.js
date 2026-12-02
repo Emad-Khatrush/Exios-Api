@@ -37,7 +37,7 @@ const suggestionsFor = async (base, session) => {
     .filter(({ distance }) => distance <= 2)
     .sort((a, b) => a.distance - b.distance)
     .slice(0, 3)
-    .map(({ user }) => ({ customerId: user.customerId, name: nameOf(user), city: user.city || '' }));
+    .map(({ user }) => ({ customerId: user.customerId, name: nameOf(user), city: rules.cityOfAccount(user.city) || '' }));
 };
 
 // Every match of these numbers, by normalized number
@@ -154,7 +154,6 @@ const resolveRows = async (inputRows, { today, session } = {}) => {
   return rows;
 };
 
-const OFFICE_OF_CITY = { طرابلس: 'tripoli', بنغازي: 'benghazi' };
 
 // What review covers: any change here after «reviewed» means the order is reviewed again.
 // Photos are left out on purpose: adding a photo does not undo the review.
@@ -166,31 +165,49 @@ const hashOf = (group, rows) => crypto.createHash('sha1').update(JSON.stringify(
 // One order per (customer, row date, method). Each row of the unknown customer is its own order.
 // Staff's choices on a group with the same key are kept: price, city and office, and «reviewed»
 // while nothing it covers has changed. A row never joins an order already created.
-const buildGroups = async (rows, previousGroups = [], { country, generalPrices, session } = {}) => {
+// splitKeys: the base keys (customer, day, method) staff chose to split, one order per package
+// (owner 2026-12-02: some customers want their packages apart even when they arrive the same day)
+const buildGroups = async (rows, previousGroups = [], { country, generalPrices, session, splitKeys = [] } = {}) => {
   const general = generalPrices || await ShipmentPrice.find().session(session || null).lean();
   const ids = [...new Set(rows.map((r) => String(r.customer)).filter((id) => id && id !== 'null'))];
   const customers = new Map((await Users.find({ _id: { $in: ids } }).select(USER_FIELDS).session(session || null).lean()).map((u) => [String(u._id), u]));
   const previous = new Map(previousGroups.map((g) => [g.key, typeof g.toObject === 'function' ? g.toObject() : g]));
+  const split = new Set(splitKeys.map(String));
 
   const groups = new Map();
   for (const row of rows) {
     const customer = customers.get(String(row.customer));
     const unknown = !customer || String(customer.customerId).toUpperCase() === UNKNOWN_CUSTOMER_ID;
     const customerKey = unknown ? `${UNKNOWN_CUSTOMER_ID}:${row._id}` : String(customer._id);
-    let key = rules.groupKey({ customerKey, date: row.date, method: row.method });
+    const baseKey = rules.groupKey({ customerKey, date: row.date, method: row.method });
+    const separated = !unknown && split.has(baseKey);
+    let key = separated ? `${baseKey}|row:${row._id}` : baseKey;
     const createdBefore = previous.get(key);
     if (createdBefore?.orderObjectId && !(createdBefore.rowIds || []).map(String).includes(String(row._id))) key = `${key}|new`;
-    if (!groups.has(key)) groups.set(key, { key, customer: customer?._id || null, customerId: customer?.customerId || UNKNOWN_CUSTOMER_ID, date: row.date, method: row.method, rows: [] });
+    if (!groups.has(key)) {
+      groups.set(key, { key, baseKey, separated, customer: customer?._id || null, customerId: customer?.customerId || UNKNOWN_CUSTOMER_ID, date: row.date, method: row.method, rows: [] });
+    }
     groups.get(key).rows.push(row);
   }
+  // A part of a split order (or the order put back together) starts from the choices made on the
+  // order it came from: its price, its city
+  const previousOf = (group) => previous.get(group.key)
+    || previous.get(group.baseKey)
+    || previousGroups.map((g) => (typeof g.toObject === 'function' ? g.toObject() : g))
+      .find((g) => g.baseKey === group.baseKey && !g.orderObjectId && (g.rowIds || []).some((id) => group.rows.some((r) => String(r._id) === String(id))));
 
   const result = [...groups.values()].map(({ rows: groupRows, ...group }) => {
     const customer = customers.get(String(group.customer));
-    const before = previous.get(group.key);
+    const exact = previous.get(group.key);
+    const inherited = exact ? null : previousOf({ ...group, rows: groupRows });
+    // Choices carry over; an order's creation, review and photos only stay with the very same order
+    const before = exact || (inherited && { priceCategory: inherited.priceCategory, price: inherited.price,
+      cityManual: inherited.cityManual, city: inherited.city, office: inherited.office });
     const suffixCity = groupRows.find((r) => r.code?.city)?.code.city;
-    let city = suffixCity || customer?.city || 'طرابلس';
-    let cityDefaulted = !suffixCity && !customer?.city;
-    let office = OFFICE_OF_CITY[city] || 'tripoli';
+    const accountCity = rules.cityOfAccount(customer?.city);
+    let city = suffixCity || accountCity || 'طرابلس';
+    let cityDefaulted = !suffixCity && !accountCity;
+    let office = rules.officeOfCity(city);
     if (before?.cityManual) {
       ({ city, office } = before);
       cityDefaulted = false;

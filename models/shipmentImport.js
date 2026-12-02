@@ -41,6 +41,10 @@ const rowSchema = new Schema({
 
 const groupSchema = new Schema({
   key: String,
+  // The customer, day and method it belongs to; separated: one of the orders this was split into
+  // (owner 2026-12-02: one order per package for a customer who wants them apart)
+  baseKey: String,
+  separated: { type: Boolean, default: false },
   customer: { type: Schema.Types.ObjectId, ref: 'User' },
   customerId: String,
   date: String,
@@ -86,6 +90,8 @@ const shipmentImportSchema = new Schema({
   },
   rows: { type: [rowSchema], default: [] },
   groups: { type: [groupSchema], default: [] },
+  // The orders (base keys) staff split into one order per package
+  splitKeys: { type: [String], default: [] },
   messages: { type: [messageSchema], default: [] },
   job: {
     kind: { type: String, default: null },

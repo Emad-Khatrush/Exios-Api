@@ -3,6 +3,22 @@
 const { normalize } = require('../trackingLinks');
 
 const CITY_OF_SUFFIX = { TP: 'طرابلس', BZ: 'بنغازي' };
+
+// A customer's account keeps its city as the app's code (Exios-Client constants/info.ts): the order
+// is sent to it by its Arabic name (owner 2026-12-02: «tripoli» was never filled in). «other» or
+// an unknown code: no city.
+const CITY_OF_ACCOUNT = {
+  tripoli: 'طرابلس', benghazi: 'بنغازي', misrata: 'مصراتة', zawiya: 'الزاوية', zliten: 'زليتن', sabratha: 'صبراتة', sabha: 'سبها',
+  bayda: 'البيضاء', tobruk: 'طبرق', ajdabiya: 'اجدابيا', derna: 'درنة', kufra: 'الكفرة', marj: 'المرج', sirte: 'سرت',
+};
+const cityOfAccount = (value) => {
+  const text = String(value ?? '').trim();
+  if (/[؀-ۿ]/.test(text)) return text;
+  return CITY_OF_ACCOUNT[text.toLowerCase()] || null;
+};
+// The office that serves a city (controllers/pricing.js offices): the east is Benghazi's
+const BENGHAZI_CITIES = ['بنغازي', 'البيضاء', 'طبرق', 'اجدابيا', 'درنة', 'الكفرة', 'المرج'];
+const officeOfCity = (city) => (BENGHAZI_CITIES.includes(city) ? 'benghazi' : 'tripoli');
 const BLOCK_REASON = 'بضاعة ممنوعة من الشحن (من المخزن)';
 
 const clean = (value) => String(value ?? '').replace(/[()（）\s]/g, '').toUpperCase();
@@ -59,4 +75,4 @@ const editDistance = (a, b) => {
   return previous[t.length];
 };
 
-module.exports = { parseCode, methodOf, blockOf, isUsableTracking, generatedTracking, normalizeTracking: normalize, groupKey, editDistance, BLOCK_REASON, CITY_OF_SUFFIX };
+module.exports = { parseCode, methodOf, blockOf, isUsableTracking, generatedTracking, normalizeTracking: normalize, groupKey, editDistance, BLOCK_REASON, CITY_OF_SUFFIX, cityOfAccount, officeOfCity, BENGHAZI_CITIES };

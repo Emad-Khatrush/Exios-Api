@@ -9,6 +9,7 @@ const ShipmentPrice = require('../models/shipmentPrices');
 const ErrorHandler = require('../utils/errorHandler');
 const { uploadToGoogleCloud, deleteFromGoogleCloud } = require('../utils/googleClould');
 const { resolveRows, buildGroups, hashOf, UNKNOWN_CUSTOMER_ID } = require('../utils/shipmentImport/resolve');
+const { cityOfAccount } = require('../utils/shipmentImport/rules');
 const { priceOptions } = require('../utils/shipmentImport/prices');
 const { runCreateJob, blockersOf } = require('../utils/shipmentImport/createJob');
 const { runSendJob } = require('../utils/shipmentImport/sendJob');
@@ -62,7 +63,8 @@ const view = async (batch) => {
   const users = await Users.find({ _id: { $in: ids } }).select('customerId firstName lastName city phone specialPrices').lean();
   const general = await ShipmentPrice.find().lean();
   const byId = new Map(users.map((u) => [String(u._id), u]));
-  const customers = Object.fromEntries(users.map((u) => [String(u._id), { customerId: u.customerId, name: nameOf(u), city: u.city || '', phone: u.phone ? String(u.phone) : '' }]));
+  // The account keeps the app's city code (tripoli...): shown by its Arabic name
+  const customers = Object.fromEntries(users.map((u) => [String(u._id), { customerId: u.customerId, name: nameOf(u), city: cityOfAccount(u.city) || '', phone: u.phone ? String(u.phone) : '' }]));
   const options = Object.fromEntries(doc.groups.map((g) => [g.key, priceOptions(byId.get(String(g.customer)), g.method, doc.settings?.country, general)]));
   return { ...doc, customers, priceOptions: options };
 };
@@ -74,7 +76,7 @@ const rebuild = async (batch) => {
   const resolved = await resolveRows(batch.rows.filter((r) => !created.has(String(r._id))), { today: today() });
   const byId = new Map(resolved.map((r) => [String(r._id), r]));
   const rows = batch.rows.map((r) => byId.get(String(r._id)) || r.toObject());
-  const groups = await buildGroups(rows, batch.groups, { country: batch.settings?.country });
+  const groups = await buildGroups(rows, batch.groups, { country: batch.settings?.country, splitKeys: batch.splitKeys || [] });
   batch.rows = rows;
   batch.groups = groups;
 };
@@ -158,7 +160,7 @@ const applyRowEdit = async (row, edit, actor) => {
 // fail on the batch's version: it is then read again and the edit applied again.
 const applyPatch = async (batch, body, actor) => {
   assertDraft(batch);
-  const { rows = [], groups = [], addRows = [], removeRowIds = [], settings } = body || {};
+  const { rows = [], groups = [], addRows = [], removeRowIds = [], settings, split = [] } = body || {};
   if (settings) {
     if (settings.country !== undefined) batch.settings.country = str(settings.country, 60) || batch.settings.country;
     if (settings.activityText !== undefined) batch.settings.activityText = str(settings.activityText, 500);
@@ -184,6 +186,17 @@ const applyPatch = async (batch, body, actor) => {
     if (edit.price !== undefined) group.price = Math.max(num(edit.price), 0);
     if (edit.city !== undefined) Object.assign(group, { city: str(edit.city, 60), cityManual: true });
     if (edit.office !== undefined) Object.assign(group, { office: str(edit.office, 40), cityManual: true });
+  }
+  // One order per package, or all of a customer's packages of the day in one (owner 2026-12-02)
+  for (const choice of Array.isArray(split) ? split : []) {
+    const baseKey = str(choice?.baseKey, 300);
+    // A draft saved before splitting existed has no baseKey yet: its key is the same
+    const its = batch.groups.filter((g) => (g.baseKey || g.key) === baseKey);
+    if (!its.length) throw new ErrorHandler(404, 'طلبية غير موجودة في الدفعة');
+    if (its.some((g) => g.orderObjectId)) throw new ErrorHandler(409, 'أُنشئت طلبية من هذه الطرود، لا يمكن فصلها أو دمجها');
+    const keys = new Set((batch.splitKeys || []).map(String));
+    if (choice.separate) keys.add(baseKey); else keys.delete(baseKey);
+    batch.splitKeys = [...keys];
   }
   await rebuild(batch);
   // «Reviewed» marks the order as the reviewer saw it (hash): changed since, it stays unreviewed
