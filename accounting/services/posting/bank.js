@@ -1141,7 +1141,7 @@ async function refundProposalFor(bank, line) {
   const amount = Math.abs(line.amount) / (10 ** ((await getConfig()).currencies.get(bank.currency)?.decimals ?? 2));
   const found = await require('./bankRefund').list({ accountId: bank._id, statementAmount: amount, paid: amount,
     day: line.day, description: line.description, originalAmount: line.originalAmount, originalCurrency: line.originalCurrency,
-    from: addDays(line.day, -180), to: line.day });
+    from: addDays(line.day, -180), to: line.day, all: true });
   const original = found.original;
   if (found.truncated || found.total !== found.results.length) return {};
   const exactExisting = found.results.filter(candidate => candidate.kind === 'existing_refund'

@@ -76,8 +76,10 @@ async function list(input = {}) {
       || Number(!!input.suggestedBillId && String(b.billId) === String(input.suggestedBillId)) - Number(!!input.suggestedBillId && String(a.billId) === String(input.suggestedBillId))
       || Number(b.kind === 'existing_refund') - Number(a.kind === 'existing_refund') || Number(!!b.merchantMatch) - Number(!!a.merchantMatch)
       || Number(b.currency === original.currency) - Number(a.currency === original.currency) || b.day.localeCompare(a.day));
-  const page = Math.max(1, parseInt(input.page, 10) || 1);
-  return { results: filtered.slice((page - 1) * 30, page * 30), total: filtered.length, page, pageSize: 30, truncated: bills.length > 1000,
+  // `all`: the whole candidate set at once (the automatic proposal must weigh every candidate)
+  const pageSize = input.all === true ? Math.max(1, filtered.length) : 30;
+  const page = input.all === true ? 1 : Math.max(1, parseInt(input.page, 10) || 1);
+  return { results: filtered.slice((page - 1) * pageSize, page * pageSize), total: filtered.length, page, pageSize, truncated: bills.length > 1000,
     original: { ...original, known: !!line?.originalCurrency || original.currency !== bank.currency } };
 }
 
