@@ -1145,13 +1145,13 @@ async function deleteLine(lineId, { session, req }) {
 // week, or one purchase bill line of the same amount. A bill already holding a credit note of this
 // very amount, not yet received, outweighs equal bills without one (owner 2026-12-03: 1688 bought
 // twice for 237.72 USD, the credit recorded on one bill; the card refund is that credit).
-async function refundProposalFor(bank, line) {
+async function refundProposalFor(bank, line, cache) {
   const amount = Math.abs(line.amount) / (10 ** ((await getConfig()).currencies.get(bank.currency)?.decimals ?? 2));
   // A saved line is read as itself (its purchase line on the card can then be found); a line still
   // being imported is described by its fields
   const found = await require('./bankRefund').list({ accountId: bank._id, ...(line._id && { lineId: line._id }), statementAmount: amount, paid: amount,
     day: line.day, description: line.description, originalAmount: line.originalAmount, originalCurrency: line.originalCurrency,
-    from: addDays(line.day, -180), to: line.day, all: true });
+    from: addDays(line.day, -180), to: line.day, all: true, ...(cache && { cache }) });
   const original = found.original;
   if (found.truncated || found.total !== found.results.length) return {};
   const exactExisting = found.results.filter(candidate => candidate.kind === 'existing_refund'
@@ -1180,6 +1180,19 @@ async function refundProposalFor(bank, line) {
   return {};
 }
 
+// One shared read of bills/refunds for all the refund lines of one call (created on first use)
+function sharedRefundCache(lines, merchant) {
+  let cache = null;
+  return () => {
+    if (!cache) {
+      const days = lines.map(l => l.day).filter(Boolean).sort();
+      cache = new (require('./bankRefund').RefundListCache)({ from: days.length ? addDays(days[0], -180) : undefined, to: days[days.length - 1] });
+      if (merchant) cache.memo.set('merchant', Promise.resolve(merchant));
+    }
+    return cache;
+  };
+}
+
 // ---- Where each line goes ----
 
 // For every unmatched line: the account it most likely belongs to. A rule whose keyword is in the
@@ -1189,8 +1202,10 @@ async function suggestions(accountId, { lineIds, matchingSettings } = {}) {
   const settings = preferences(matchingSettings);
   const lines = await BankStatementLine.find({ accountId, lineStatus: 'unmatched', ...(lineIds && { _id: { $in: lineIds } }) }).lean();
   if (!lines.length) return {};
-  const guess = await guesser(accountId, settings);
-  const safetyGuess = settings.engines.includes('classification') && settings.engines.includes('history') ? guess : await guesser(accountId);
+  // The vendors are read once and shared by the guessers and the refund proposals
+  const merchant = await bankMerchants.matcher(accountId);
+  const guess = await guesser(accountId, settings, { merchant });
+  const safetyGuess = settings.engines.includes('classification') && settings.engines.includes('history') ? guess : await guesser(accountId, undefined, { merchant });
   const links = await findLinks(await bankAccount(accountId), lines);
   const tripHints = await require('./bankTripCostHints').hints(lines, await bankAccount(accountId), settings, safetyGuess);
   const wip = await resolveAccount('purchase_cost_wip');
@@ -1201,6 +1216,7 @@ async function suggestions(accountId, { lineIds, matchingSettings } = {}) {
   const bank = await bankAccount(accountId);
   const bills = billCache(lines.map(line => line.day));
   const vendorBills = settings.engines.includes('purchases') ? await require('./vendorOpenBills').finder() : null;
+  const refundCache = sharedRefundCache(lines, merchant);
   for (const [index, line] of lines.entries()) {
     if (line.duplicateReviewPending) {
       result[line._id] = { account: null, requiresConfirmation: true, duplicates: [], source: 'statement_repeat',
@@ -1231,7 +1247,7 @@ async function suggestions(accountId, { lineIds, matchingSettings } = {}) {
     if (needsRefundReview(line, safetyGuess(line))) Object.assign(result[line._id], {
       ...guess(line), isRefund: true, source: 'refund', requiresConfirmation: true, refundAccount: guess(line).account, account: null, link: null,
       reason: 'مبلغ وارد من مورد مشتريات؛ راجع الفاتورة أو الريفاند الأصلي قبل الاعتماد',
-      ...(line.amount > 0 && await refundProposalFor(bank, line)),
+      ...(line.amount > 0 && await refundProposalFor(bank, line, refundCache())),
     });
     result[line._id] = permittedHint(result[line._id], settings);
     result[line._id].tripCandidates = tripHints[index];
@@ -1330,15 +1346,19 @@ async function existingBillHint(line, bank, vendorName, settings = preferences()
 
 // Where a statement line goes: a rule whose keyword is in its text, else the account the same
 // text was posted to last time, else nothing
-async function guesser(accountId, settings = preferences()) {
+async function guesser(accountId, settings = preferences(), { merchant: sharedMerchant } = {}) {
   const sourceBank = await bankAccount(accountId);
   const bankName = sourceBank.name || '';
   const [rules, history] = await Promise.all([
     BankRule.find({ $or: [{ accountId }, { accountId: null }] }).populate('counterAccountId', 'code name isActive').lean(),
-    BankStatementLine.find({ accountId, lineStatus: 'created_entry' }).sort({ updatedAt: -1 }).limit(500).populate('entryId', 'lines').populate('billId', 'lines').lean(),
+    // Only the fields the learning reads: whole lines, entries and bills made this one of the slowest
+    // reads of the page on the live data (owner 2026-12-03)
+    BankStatementLine.find({ accountId, lineStatus: 'created_entry' }).select('description entryId billId').sort({ updatedAt: -1 }).limit(500)
+      .populate('entryId', 'lines.accountId lines.office').populate('billId', 'lines.accountId lines.office lines.target').lean(),
   ]);
   const learned = new Map();
-  const merchant = await bankMerchants.matcher(accountId);
+  // One matcher per page load: reading the vendors is slow on the live data
+  const merchant = sharedMerchant || await bankMerchants.matcher(accountId);
   const merchantAccounts = new Map((await Account.find({ isActive: true, isGroup: { $ne: true } }).select('code seedKey name currency type isCash cashKind office isActive').lean()).map(a => [String(a._id), a]));
   const purchaseAccount = [...merchantAccounts.values()].find(a => a.code === '510400');
   const serviceRoleId = (await getConfig()).settings?.accountRoles?.cost_services;
@@ -1447,6 +1467,7 @@ async function classifyRows(accountId, rows, matchingSettings) {
   const unit = await unitOf(accountId);
   const taken = new Set();
   const bills = billCache(days);
+  const previewRefundCache = sharedRefundCache(docs);
   return Promise.all(docs.map(async (doc, index) => {
     if (known.has(doc.fingerprint)) return { status: 'imported' };
     if (referenceRepeats.has(doc.fingerprint)) return { status: 'possibleImported', requiresConfirmation: true,
@@ -1488,7 +1509,7 @@ async function classifyRows(accountId, rows, matchingSettings) {
     const billed = doc.amount < 0 && (link || type === 'expense');
     // (money received from a vendor keeps the vendor the rule names)
     const vendorName = target.vendorName || (billed ? merchantOf(doc.description) || null : null);
-    const refundProposal = identifiedRefund && doc.amount > 0 ? await refundProposalFor(account, doc) : {};
+    const refundProposal = identifiedRefund && doc.amount > 0 ? await refundProposalFor(account, doc, previewRefundCache()) : {};
     const reviewTarget = tripHints[index].length ? { ...target, account: null, link: null, source: 'bill', requiresConfirmation: true,
       suggestedBillId: tripHints[index][0].billId, billCandidates: tripHints[index].map(candidate => ({ ...candidate, _id: candidate.billId })) } : target;
     return { status: twin ? 'maybeDuplicate' : 'new', entry: twin ? { _id: twin._id, number: twin.number, day: twin.day, description: twin.description, difference: twin.difference } : null, ...permittedHint(reviewTarget, settings), vendorName, tripCandidates: tripHints[index], ...refundProposal };

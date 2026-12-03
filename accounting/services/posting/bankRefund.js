@@ -30,7 +30,20 @@ async function returnedPair(bill, line, originalAmount, session) {
   return out ? { credit, out } : null;
 }
 
+// Shared reads for many refund lines of one account (the automatic proposals): the bills, refunds and
+// credit notes are read once for the whole window, then each line is worked out in memory. On the live
+// data ten refund lines took 37 s one by one (owner 2026-12-03, Albaraka card: «تعذر تحميل الاقتراحات»).
+class RefundListCache {
+  constructor({ from, to } = {}) { this.from = from; this.to = to; this.memo = new Map(); }
+  // The result is kept, never the query itself: a Mongoose query awaited twice would run twice (and fail)
+  get(key, read) { if (!this.memo.has(key)) this.memo.set(key, Promise.resolve().then(read)); return this.memo.get(key); }
+}
+const inDays = (value, from, to) => (!from || value >= from) && (!to || value <= to);
+
 async function list(input = {}) {
+  // Only an internal cache object is honoured (never one parsed from a request)
+  const cache = input.cache instanceof RefundListCache ? input.cache : null;
+  const read = (key, fn) => (cache ? cache.get(key, fn) : fn());
   if (!mongoose.isValidObjectId(input.accountId)) throw fail('اختر الحساب');
   const bank = await Account.findById(input.accountId).lean();
   if (!bank?.isCash || !bank.isActive) throw fail('اختر حساب البنك');
@@ -45,7 +58,7 @@ async function list(input = {}) {
   const original = originalOf({ ...line, amount: line?.amount ?? Math.round(Number(input.paid || 0) * 10 ** decimals) }, bank.currency, decimals);
   const day = { ...(input.from && { $gte: input.from }), ...(input.to && { $lte: input.to }) };
   // A generic vendor (historical purchases) cannot conflict with the merchant the statement names
-  const generic = new Set((await require('../../models/documents').Vendor.find({ seedKey: { $in: require('./bankMatchValidation').GENERIC_VENDORS } }).distinct('_id')).map(String));
+  const generic = new Set((await read('generic', () => require('../../models/documents').Vendor.find({ seedKey: { $in: require('./bankMatchValidation').GENERIC_VENDORS } }).distinct('_id'))).map(String));
   if (input.partnerId && !mongoose.isValidObjectId(input.partnerId)) throw fail('العميل غير صالح');
   const customerOrders = input.partnerId ? await Order.distinct('_id', { user: input.partnerId }) : null;
   // The automatic proposal (`all`) needs only bills that can hold this refund: the line's own original
@@ -54,14 +67,32 @@ async function list(input = {}) {
   const knownOriginal = !!line?.originalCurrency || original.currency !== bank.currency;
   // The picker's default view (matchable only) can never show those either; «all» keeps every bill
   const proposalScope = (input.all === true || input.status !== 'all') && knownOriginal && original.amount > 0 ? { currency: original.currency, total: { $gte: original.amount - 0.0005 } } : {};
-  const bills = await SupplierBill.find({ status: 'posted', isCreditNote: { $ne: true }, ...proposalScope, ...(customerOrders && { 'lines.orderId': { $in: customerOrders } }), ...(Object.keys(day).length ? { day } : {}) })
-    .sort({ day: -1 }).limit(1001).populate('vendorId', 'name').populate('lines.orderId', 'orderId').lean();
-  const merchant = (await require('./bankMerchants').matcher(bank._id))(line || {});
-  const refunds = await CustomerRefund.find({ status: 'posted', accountId: bank._id, ...(input.partnerId && { partnerId: input.partnerId }), ...(Object.keys(day).length ? { day } : {}) }).populate('orderId', 'orderId').lean();
-  const credits = await SupplierBill.find({ status: 'posted', isCreditNote: true, originalBillId: { $in: bills.map(b => b._id) } }).lean();
-  const postedRefunds = await CustomerRefund.find({ status: 'posted', $or: [{ billId: { $in: bills.map(b => b._id) } }, { orderId: { $in: bills.flatMap(b => b.lines.map(l => l.orderId?._id).filter(Boolean)) } }] }).lean();
-  const used = new Set((await BankStatementLine.distinct('customerRefundId', { lineStatus: { $in: ['created_entry', 'matched'] } })).filter(Boolean).map(String));
-  const refundBills = await SupplierBill.find({ _id: { $in: refunds.map(r => r.billId).filter(Boolean) } }).select('vendorId').lean();
+  // Only the fields a candidate row reads (the live database is read slowly: every byte counts)
+  const billQuery = (filter, limit) => SupplierBill.find({ status: 'posted', isCreditNote: { $ne: true }, ...filter })
+    .select('number day total currency vendorId status lines._id lines.description lines.amount lines.target lines.orderId')
+    .sort({ day: -1 }).limit(limit).populate('vendorId', 'name').populate('lines.orderId', 'orderId').lean();
+  // With the shared cache: every bill of the currency in the whole window once, then this line's slice
+  const shared = cache && proposalScope.currency && !customerOrders;
+  const bills = shared
+    ? (await read(`bills:${proposalScope.currency}`, () => billQuery({ currency: proposalScope.currency,
+      ...((cache.from || cache.to) && { day: { ...(cache.from && { $gte: cache.from }), ...(cache.to && { $lte: cache.to }) } }) }, 20000)))
+      .filter(b => Number(b.total) >= original.amount - 0.0005 && inDays(b.day, input.from, input.to)).slice(0, 1001)
+    : await billQuery({ ...proposalScope, ...(customerOrders && { 'lines.orderId': { $in: customerOrders } }), ...(Object.keys(day).length ? { day } : {}) }, 1001);
+  const merchant = (await read('merchant', () => require('./bankMerchants').matcher(bank._id)))(line || {});
+  const refunds = cache && !input.partnerId
+    ? (await read('refunds', () => CustomerRefund.find({ status: 'posted', accountId: bank._id }).populate('orderId', 'orderId').lean())).filter(r => inDays(r.day, input.from, input.to))
+    : await CustomerRefund.find({ status: 'posted', accountId: bank._id, ...(input.partnerId && { partnerId: input.partnerId }), ...(Object.keys(day).length ? { day } : {}) }).populate('orderId', 'orderId').lean();
+  // Credits and order refunds of the bills: for the cached set, read once for all its bills
+  const billSet = shared ? await read(`bills:${proposalScope.currency}`, () => null) : bills;
+  const credits = await (shared ? fn => read(`credits:${proposalScope.currency}`, fn) : fn => fn())(() => SupplierBill.find({ status: 'posted', isCreditNote: true, originalBillId: { $in: billSet.map(b => b._id) } }).lean());
+  const postedRefunds = await (shared ? fn => read(`postedRefunds:${proposalScope.currency}`, fn) : fn => fn())(() => CustomerRefund.find({ status: 'posted', $or: [{ billId: { $in: billSet.map(b => b._id) } }, { orderId: { $in: billSet.flatMap(b => b.lines.map(l => l.orderId?._id).filter(Boolean)) } }] }).lean());
+  const groupBy = (rows, key) => { const map = new Map(); for (const row of rows) { const k = String(row[key]); if (!map.has(k)) map.set(k, []); map.get(k).push(row); } return map; };
+  const refundsByBill = groupBy(postedRefunds.filter(r => r.billId), 'billId');
+  const creditsByBill = groupBy(credits, 'originalBillId');
+  const used = new Set((await read('used', () => BankStatementLine.distinct('customerRefundId', { lineStatus: { $in: ['created_entry', 'matched'] } }))).filter(Boolean).map(String));
+  const refundBills = cache && !input.partnerId
+    ? await read('refundBills', async () => SupplierBill.find({ _id: { $in: (await cache.get('refunds', () => null)).map(r => r.billId).filter(Boolean) } }).select('vendorId').lean())
+    : await SupplierBill.find({ _id: { $in: refunds.map(r => r.billId).filter(Boolean) } }).select('vendorId').lean();
   const rows = refunds.map(r => {
     const originalBill = refundBills.find(b => String(b._id) === String(r.billId));
     const merchantMismatch = !!merchant && !!originalBill && !generic.has(String(originalBill.vendorId)) && String(merchant.vendorId) !== String(originalBill.vendorId);
@@ -73,8 +104,8 @@ async function list(input = {}) {
     bankAmount: r.amount, bankCurrency: r.currency, valuationUsd: r.usd / 100, walletUsd: (r.legacyWalletUsd || r.walletUsd) / 100, legacyWalletStatementId: r.legacyWalletStatementId, canMatch: !used.has(String(r._id)) && (!(line?.amount || input.paid) || Math.round(r.amount * 10 ** decimals) === (line?.amount || Math.round(Number(input.paid) * 10 ** decimals))),
   }; });
   for (const bill of bills.slice(0, 1000)) {
-    const refunded = postedRefunds.filter(r => String(r.billId) === String(bill._id));
-    const billCredits = credits.filter(c => String(c.originalBillId) === String(bill._id));
+    const refunded = refundsByBill.get(String(bill._id)) || [];
+    const billCredits = creditsByBill.get(String(bill._id)) || [];
     const remaining = Math.max(0, Number(bill.total) - billCredits.reduce((s, c) => s + Number(c.total), 0)
       - refunded.reduce((s, r) => s + (r.originalCurrency === bill.currency ? Number(r.originalAmount || 0) : 0), 0));
     const orders = bill.lines.filter(l => l.orderId).map(l => ({ _id: l.orderId._id, number: l.orderId.orderId, description: l.description }));
@@ -243,4 +274,4 @@ async function match(id, input, { session, req }) {
   await logAudit({ req, action: 'bank.refund', model: 'AccountingBankStatementLine', docId: line._id, after: { billId: bill._id, refundId: line.customerRefundId, receiptId: line.receiptId } }, session);
   return line;
 }
-module.exports = { list, match };
+module.exports = { list, match, RefundListCache };

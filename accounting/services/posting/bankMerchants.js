@@ -21,7 +21,9 @@ function isPaymentChannel(line, account) {
 }
 async function matcher(accountId, session) {
   const account = await Account.findById(accountId).select('cashKind').session(session || null).lean();
-  const vendors = await Vendor.find({ isActive: true, type: { $in: ['supplier', 'service'] } }).session(session || null).lean();
+  // Only what the matching reads (the live database is read slowly: every byte counts)
+  const vendors = await Vendor.find({ isActive: true, type: { $in: ['supplier', 'service'] } })
+    .select('name type bankPurpose bankAccountCode bankOffice bankAliases bankMappings').session(session || null).lean();
   const details = v => ({ vendorType: v.type, bankPurpose: v.bankPurpose, bankAccountCode: v.bankAccountCode, bankOffice: v.bankOffice });
   return line => {
     const text = merchantKey(line.description);

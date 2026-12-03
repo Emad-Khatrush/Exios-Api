@@ -585,7 +585,9 @@ module.exports.cancelBankLineEntry = handle(async (req, res) => {
 // The account each unmatched line most likely belongs to, and the lines that may already be in the books
 module.exports.bankSuggestions = handle(async (req, res) => {
   if (!isObjectId(req.query.accountId)) throw badRequest('اختر الحساب');
-  res.json(await bank.suggestions(req.query.accountId, { matchingSettings: req.query.matchingSettings }));
+  // `lineId`: only that line (opening one review), not every unmatched line of the account
+  if (req.query.lineId !== undefined && !isObjectId(req.query.lineId)) throw badRequest('سطر الكشف غير صالح');
+  res.json(await bank.suggestions(req.query.accountId, { matchingSettings: req.query.matchingSettings, ...(req.query.lineId && { lineIds: [oid(req.query.lineId)] }) }));
 });
 
 // The table before importing: each row's status and the account it would go to (nothing saved)
