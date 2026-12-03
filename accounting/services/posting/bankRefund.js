@@ -141,7 +141,9 @@ async function match(id, input, { session, req }) {
   if (!selected || !['order', 'expense', 'trip', 'customs'].includes(selected.target)) throw fail('اختر بند الفاتورة الذي أُعيدت قيمته');
   const priorCredits = await SupplierBill.find({ originalBillId: bill._id, isCreditNote: true, status: 'posted' }).session(session).lean();
   const priorRefunds = await CustomerRefund.find({ billId: bill._id, status: 'posted' }).session(session).lean();
-  const unreceivedCredits = selected.target !== 'order' && await payables.apBalance(payables.billKey(bill._id), session) < 0
+  // A credit already recorded on the bill and not yet received (the supplier owes it back) is what
+  // this money is, for an order's bill too: receive it, never lower the cost a second time
+  const unreceivedCredits = await payables.apBalance(payables.billKey(bill._id), session) < 0
     ? priorCredits.filter(c => c.currency === bill.currency && Math.abs(Number(c.total) - originalAmount) < 0.0005 && c.day <= line.day) : [];
   if (unreceivedCredits.length > 1) throw fail('يوجد أكثر من إشعار دائن بنفس القيمة؛ راجع استلام المورد قبل المطابقة');
   const existingCredit = unreceivedCredits[0];
@@ -153,7 +155,7 @@ async function match(id, input, { session, req }) {
   const usd = bank.currency === 'USD' ? amount : Number(line.settlementUsd) > 0 ? Number(line.settlementUsd)
     : known && original.currency === 'USD' ? originalAmount : (await rates.toUsd(line.amount, currencyOf(bank), line.day)) / 100;
   const key = `BANK_REFUND:${line._id}:${line.postingAttempt || 0}`;
-  if (selected.target === 'order') {
+  if (selected.target === 'order' && !existingCredit) {
     // The existing order refund already records BOTH the incoming money and cost reduction.
     // Reuse it, never add a supplier credit note on top of it.
     const existing = await CustomerRefund.find({ orderId: selected.orderId, accountId: bank._id, status: 'posted', amount,
