@@ -34,7 +34,7 @@ async function returnedPair(bill, line, originalAmount, session) {
 // credit notes are read once for the whole window, then each line is worked out in memory. On the live
 // data ten refund lines took 37 s one by one (owner 2026-12-03, Albaraka card: «تعذر تحميل الاقتراحات»).
 class RefundListCache {
-  constructor({ from, to } = {}) { this.from = from; this.to = to; this.memo = new Map(); }
+  constructor({ from, to, lines = [] } = {}) { this.from = from; this.to = to; this.memo = new Map(); this.lines = new Map(lines.filter(l => l._id).map(l => [String(l._id), l])); }
   // The result is kept, never the query itself: a Mongoose query awaited twice would run twice (and fail)
   get(key, read) { if (!this.memo.has(key)) this.memo.set(key, Promise.resolve().then(read)); return this.memo.get(key); }
 }
@@ -45,9 +45,11 @@ async function list(input = {}) {
   const cache = input.cache instanceof RefundListCache ? input.cache : null;
   const read = (key, fn) => (cache ? cache.get(key, fn) : fn());
   if (!mongoose.isValidObjectId(input.accountId)) throw fail('اختر الحساب');
-  const bank = await Account.findById(input.accountId).lean();
+  const bank = await read(`bank:${input.accountId}`, () => Account.findById(input.accountId).lean());
   if (!bank?.isCash || !bank.isActive) throw fail('اختر حساب البنك');
-  const stored = input.lineId && mongoose.isValidObjectId(input.lineId) ? await BankStatementLine.findById(input.lineId).lean() : null;
+  // Lines the caller has just read (suggestions) are not read again, one by one
+  const stored = input.lineId && mongoose.isValidObjectId(input.lineId)
+    ? cache?.lines.get(String(input.lineId)) || await BankStatementLine.findById(input.lineId).lean() : null;
   if (input.lineId && !stored) throw fail('سطر الكشف غير موجود');
   const line = stored || { ...input, amount: Math.round(Number(input.statementAmount ?? input.paid ?? 0) * 10 ** ((await getConfig()).currencies.get(bank.currency)?.decimals ?? 2)) };
   assertDirection(line, true, { preview: true });
@@ -66,7 +68,11 @@ async function list(input = {}) {
   // Without this the 180 days hold over 1000 bills on the live data: the list was cut short and slow.
   const knownOriginal = !!line?.originalCurrency || original.currency !== bank.currency;
   // The picker's default view (matchable only) can never show those either; «all» keeps every bill
-  const proposalScope = (input.all === true || input.status !== 'all') && knownOriginal && original.amount > 0 ? { currency: original.currency, total: { $gte: original.amount - 0.0005 } } : {};
+  // The automatic proposal takes only a bill in the line's own currency at its amount, so a line
+  // imported without its original currency is scoped (and shared) the same way: by the bank's currency
+  // (Kuveyt card 2026-12-03: 43 such lines each read 180 days of bills in every currency, H12)
+  const proposalScope = (input.all === true || (input.status !== 'all' && knownOriginal)) && original.amount > 0
+    ? { currency: original.currency, total: { $gte: original.amount - 0.0005 } } : {};
   // Only the fields a candidate row reads (the live database is read slowly: every byte counts)
   const billQuery = (filter, limit) => SupplierBill.find({ status: 'posted', isCreditNote: { $ne: true }, ...filter })
     .select('number day total currency vendorId status lines._id lines.description lines.amount lines.target lines.orderId')

@@ -1186,7 +1186,7 @@ function sharedRefundCache(lines, merchant) {
   return () => {
     if (!cache) {
       const days = lines.map(l => l.day).filter(Boolean).sort();
-      cache = new (require('./bankRefund').RefundListCache)({ from: days.length ? addDays(days[0], -180) : undefined, to: days[days.length - 1] });
+      cache = new (require('./bankRefund').RefundListCache)({ from: days.length ? addDays(days[0], -180) : undefined, to: days[days.length - 1], lines });
       if (merchant) cache.memo.set('merchant', Promise.resolve(merchant));
     }
     return cache;
