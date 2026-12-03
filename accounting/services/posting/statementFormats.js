@@ -102,8 +102,13 @@ const albarakaCard = {
   detect: (text) => /alBaraka/i.test(text) && /Kredi\s*Kartı\s*Ekstre/i.test(text),
   parse(text) {
     const start = /^(\d{1,2}) (Ocak|Şubat|Mart|Nisan|Mayıs|Haziran|Temmuz|Ağustos|Eylül|Ekim|Kasım|Aralık)\s*(\d{4})(.*)$/i;
-    const amountOnly = new RegExp(`^([+-]?)(${TR_AMOUNT.replace('-?', '')})$`);
-    const amountAtEnd = new RegExp(`^(.*?)([+-]?)(${TR_AMOUNT.replace('-?', '')})$`);
+    // The Worldpuan column is glued after the amount ("954,502" = 954,50 and 2 points): an amount
+    // has exactly two decimals, so the digits after them are points (statement 25.11.2026)
+    const amountOnly = new RegExp(`^([+-]?)(${TR_AMOUNT.replace('-?', '')})\\d{0,6}$`);
+    const amountAtEnd = new RegExp(`^(.*?)([+-]?)(${TR_AMOUNT.replace('-?', '')})\\d{0,6}$`);
+    // A section's total, a card's heading and the summary box end any movement still open: an
+    // amount after them is never that movement's (a purchase once took 11.920,97 from the box)
+    const boundary = /HARCAMA\s*TOPLAMI|HARCAMALARI\s*$|Devreden\s*Bakiye|Devir\s*Bakiyesi|D[öo]nem\s*Borcu/i;
     const rows = [];
     let open = null;
     const close = (sign, amount) => {
@@ -119,6 +124,7 @@ const albarakaCard = {
     for (const raw of text.split(/\r?\n/)) {
       const line = raw.trim();
       if (!line) continue;
+      if (boundary.test(line)) { open = null; continue; }
       const head = line.match(start);
       if (head) {
         const day = `${head[3]}-${String(TR_MONTHS[head[2].toLocaleLowerCase('tr')]).padStart(2, '0')}-${head[1].padStart(2, '0')}`;
