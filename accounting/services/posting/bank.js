@@ -1024,6 +1024,14 @@ async function setIgnored(lineId, ignored, { session, req }) {
   const line = await BankStatementLine.findById(lineId).session(session);
   if (!line) throw fail('سطر الكشف غير موجود');
   if (!ignored && line.duplicateResolvedToId) throw fail('هذا السطر نسخة من سطر أصلي؛ افتح السطر الأصلي بدل إعادة تفعيله');
+  // A returned purchase closed with its refund (bankRefund): both lines open again together
+  if (!ignored && line.returnedPairLineId) {
+    const pairIds = [line._id, line.returnedPairLineId];
+    await BankStatementLine.updateMany({ _id: { $in: pairIds }, lineStatus: 'ignored' }, { $set: { lineStatus: 'unmatched' },
+      $unset: { returnedPairLineId: 1, coveredNote: 1, billId: 1, creditNoteId: 1, matchedOriginalAmount: 1, matchedOriginalCurrency: 1 } }, { session });
+    await logAudit({ req, action: 'bank.returnedPurchaseUndo', model: 'AccountingBankStatementLine', docId: line._id, after: { lineIds: pairIds } }, session);
+    return BankStatementLine.findById(line._id).session(session);
+  }
   if (ignored && line.lineStatus !== 'unmatched') throw fail('السطر مطابق مسبقاً');
   if (!ignored && line.lineStatus === 'created_entry') throw fail('لهذا السطر قيد؛ ألغِ القيد من شاشة القيود');
   if (!ignored && line.lineStatus === 'matched') {
@@ -1139,7 +1147,9 @@ async function deleteLine(lineId, { session, req }) {
 // twice for 237.72 USD, the credit recorded on one bill; the card refund is that credit).
 async function refundProposalFor(bank, line) {
   const amount = Math.abs(line.amount) / (10 ** ((await getConfig()).currencies.get(bank.currency)?.decimals ?? 2));
-  const found = await require('./bankRefund').list({ accountId: bank._id, statementAmount: amount, paid: amount,
+  // A saved line is read as itself (its purchase line on the card can then be found); a line still
+  // being imported is described by its fields
+  const found = await require('./bankRefund').list({ accountId: bank._id, ...(line._id && { lineId: line._id }), statementAmount: amount, paid: amount,
     day: line.day, description: line.description, originalAmount: line.originalAmount, originalCurrency: line.originalCurrency,
     from: addDays(line.day, -180), to: line.day, all: true });
   const original = found.original;
@@ -1149,18 +1159,22 @@ async function refundProposalFor(bank, line) {
   const exactBills = found.results.flatMap(candidate => {
     if (candidate.kind !== 'bill' || !candidate.canMatch || candidate.merchantMismatch || candidate.currency !== original?.currency) return [];
     const lines = (candidate.refundLines || []).filter(l => Math.abs(Number(l.amount) - Number(original?.amount)) < 0.005);
-    if (candidate.hasUnreceivedCredit && candidate.refundLines?.length === 1) return [{ candidate, line: candidate.refundLines[0] }];
+    if ((candidate.hasUnreceivedCredit || candidate.returnedPurchase) && candidate.refundLines?.length === 1) return [{ candidate, line: candidate.refundLines[0] }];
     return lines.length === 1 ? [{ candidate, line: lines[0] }] : [];
   });
-  const credited = exactBills.filter(b => b.candidate.hasUnreceivedCredit);
+  // The bill's own credit note is the strongest evidence: awaiting receipt, or returned before payment
+  const credited = exactBills.filter(b => b.candidate.hasUnreceivedCredit || b.candidate.returnedPurchase);
   const billSummary = b => ({ refundSuggestion: { number: b.candidate.number, day: b.candidate.day, amount: b.candidate.amount, currency: b.candidate.currency,
-    vendorName: b.candidate.vendorName, orders: (b.candidate.orders || []).map(o => o.number), credit: !!b.candidate.hasUnreceivedCredit } });
+    vendorName: b.candidate.vendorName, orders: (b.candidate.orders || []).map(o => o.number), credit: !!b.candidate.hasUnreceivedCredit,
+    returnedPurchase: !!b.candidate.returnedPurchase, creditNumber: b.candidate.creditNumber, pairLineDay: b.candidate.pairLineDay } });
   if (exactExisting.length === 1 && exactBills.length === 0) return { suggestedRefundId: exactExisting[0].refundId,
     refundSuggestion: { number: exactExisting[0].number, day: exactExisting[0].day, amount: exactExisting[0].amount, currency: exactExisting[0].currency, existingRefund: true,
       orders: (exactExisting[0].orders || []).map(o => o.number) },
     refundMatchReason: 'ريفاند واحد مسجل بنفس المبلغ والأسبوع على هذا الحساب.' };
   if (exactExisting.length === 0 && credited.length === 1) return { suggestedBillId: credited[0].candidate.billId, suggestedRefundLineId: credited[0].line._id,
-    ...billSummary(credited[0]), refundMatchReason: 'فاتورة عليها إشعار دائن بنفس المبلغ لم يُقبض بعد؛ هذا السطر هو قبضه.' };
+    ...billSummary(credited[0]), refundMatchReason: credited[0].candidate.returnedPurchase
+      ? `شراء أُعيد قبل سداده: الفاتورة وإشعارها الدائن ${credited[0].candidate.creditNumber} متقابلان، وسطر الشراء ${credited[0].candidate.pairLineDay} على البطاقة يُغلق مع هذا الاسترداد بلا قيد.`
+      : 'فاتورة عليها إشعار دائن بنفس المبلغ لم يُقبض بعد؛ هذا السطر هو قبضه.' };
   if (exactExisting.length === 0 && exactBills.length === 1) return { suggestedBillId: exactBills[0].candidate.billId, suggestedRefundLineId: exactBills[0].line._id,
     ...billSummary(exactBills[0]), refundMatchReason: 'بند مشتريات واحد بنفس المبلغ والعملة وبتاريخ سابق.' };
   return {};

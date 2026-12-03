@@ -455,6 +455,9 @@ const bankLineSchema = new Schema({
   partnerStatementIds: [{ type: Schema.Types.ObjectId, ref: 'UserStatement' }],
   // A line of the count period with nothing to post (a transfer between two counted accounts): why
   coveredNote: String,
+  // A purchase returned before it was paid in the books (bill + full credit note): the card's outgoing
+  // line and its refund are closed together with no entry, each pointing at the other
+  returnedPairLineId: { type: Schema.Types.ObjectId, ref: 'AccountingBankStatementLine' },
   // Supplier payments this line made for a partner's grouped Alipay transfers (cancelled with the match)
   groupPaymentIds: [{ type: Schema.Types.ObjectId, ref: 'AccountingSupplierPayment' }],
   // Yuan purchases this line recorded for the yuan a partner sold us in it (cancelled with the match)

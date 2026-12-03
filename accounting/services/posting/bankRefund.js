@@ -10,6 +10,26 @@ const payables = require('./payables');
 const { logAudit } = require('../audit');
 const { assertDirection, assertMerchant } = require('./bankMatchValidation');
 
+// A purchase returned before it was paid in the books (owner 2026-12-03, BILL/2026/0194 + CN/2026/0001):
+// the bill is fully credited and nothing is owed either way, yet on the card the purchase went out
+// and the refund came back. The pair is the bill's own credit (not yet used by another line) and the
+// card's unmatched outgoing line of the same amount, no later than the refund and within 60 days.
+async function returnedPair(bill, line, originalAmount, session) {
+  if (!line?._id || !line.accountId || !(line.amount > 0)) return null;
+  const credits = await SupplierBill.find({ originalBillId: bill._id, isCreditNote: true, status: 'posted', currency: bill.currency, day: { $lte: line.day } }).session(session || null).lean();
+  const credited = credits.reduce((sum, c) => sum + Number(c.total || 0), 0);
+  const credit = credits.find(c => Math.abs(Number(c.total) - originalAmount) < 0.0005);
+  // Only a full return of an unpaid bill: the bill and its credits cancel, nothing paid or received
+  if (!credit || Math.abs(credited - Number(bill.total)) >= 0.0005 || Math.abs(Number(bill.total) - originalAmount) >= 0.0005) return null;
+  if (await payables.apBalance(payables.billKey(bill._id), session) !== 0) return null;
+  if (await BankStatementLine.exists({ creditNoteId: credit._id, lineStatus: { $ne: 'unmatched' } }).session(session || null)) return null;
+  const outs = await BankStatementLine.find({ accountId: line.accountId, lineStatus: 'unmatched', amount: -line.amount, _id: { $ne: line._id },
+    day: { $gte: require('../dates').addDays(line.day, -60), $lte: line.day }, duplicateReviewPending: { $ne: true }, purchaseReviewPending: { $ne: true } })
+    .sort({ day: -1, _id: 1 }).session(session || null).lean();
+  const out = outs.find(o => !o.originalCurrency || (o.originalCurrency === bill.currency && Math.abs(Number(o.originalAmount) - originalAmount) < 0.0005));
+  return out ? { credit, out } : null;
+}
+
 async function list(input = {}) {
   if (!mongoose.isValidObjectId(input.accountId)) throw fail('اختر الحساب');
   const bank = await Account.findById(input.accountId).lean();
@@ -59,6 +79,8 @@ async function list(input = {}) {
     const unreceivedExactCredit = known && original.currency === bill.currency
       && billCredits.some(c => c.currency === bill.currency && c.day <= line.day && Math.abs(Number(c.total) - Number(original.amount)) < 0.0005)
       && await payables.apBalance(payables.billKey(bill._id)) < 0;
+    const pair = !unreceivedExactCredit && line?._id && known && original.currency === bill.currency
+      ? await returnedPair(bill, line, Number(original.amount)) : null;
     rows.push({ _id: `bill:${bill._id}`, kind: 'bill', billId: bill._id, source: orders.length ? 'order' : 'direct', number: bill.number, day: bill.day,
       amount: bill.total, currency: bill.currency, vendorName: bill.vendorId?.name, vendorId: bill.vendorId?._id,
       merchantMatch: !!merchant && String(merchant.vendorId) === String(bill.vendorId?._id), description: bill.lines.map(l => l.description).join('، '), orders,
@@ -67,6 +89,9 @@ async function list(input = {}) {
       status: unreceivedExactCredit ? 'recorded_credit' : 'refundable', refundableAmount: remaining, hasUnreceivedCredit: unreceivedExactCredit,
       canMatch: !currencyMismatch && (!excessive || unreceivedExactCredit) && (!line.day || bill.day <= line.day) && (remaining > 0 || unreceivedExactCredit) && bill.lines.every(l => ['order', 'expense', 'trip', 'customs'].includes(l.target)),
       refundLines: bill.lines.map(l => ({ _id: l._id, amount: l.amount, description: l.description, orderId: l.orderId?._id, orderNumber: l.orderId?.orderId, target: l.target })),
+      // Returned before it was paid: offered with the card's purchase line it closes against
+      ...(pair && { status: 'returned_purchase', returnedPurchase: true, pairLineId: pair.out._id, pairLineDay: pair.out.day, creditNumber: pair.credit.number,
+        canMatch: !currencyMismatch && !merchantMismatch, matchProblems: merchantMismatch ? ['المورد مختلف عن تاجر الكشف'] : [] }),
     });
   }
   const query = String(input.q || '').trim().toLowerCase();
@@ -139,6 +164,22 @@ async function match(id, input, { session, req }) {
   const known = !!line.originalCurrency || original.currency !== bank.currency;
   const originalAmount = known ? original.amount : Number(input.refundOriginalAmount);
   if ((known && original.currency !== bill.currency) || !(originalAmount > 0)) throw fail('حدد مبلغ الاسترداد بعملة الفاتورة الأصلية المطابقة للكشف');
+  // Returned before it was paid: close the refund and the card's purchase line together, no entry
+  const pair = await returnedPair(bill, line, originalAmount, session);
+  if (pair) {
+    if (Number(input.walletUsd || 0)) throw fail('شراء أُعيد قبل سداده: لا شيء يُضاف لمحفظة العميل من هذا السطر');
+    const note = `شراء مُعاد: ${bill.number} وإشعاره الدائن ${pair.credit.number}؛ الشراء ${pair.out.day} والاسترداد ${line.day} على البطاقة متقابلان بلا قيد`;
+    const closed = await BankStatementLine.updateOne({ _id: pair.out._id, lineStatus: 'unmatched' },
+      { $set: { lineStatus: 'ignored', coveredNote: note, billId: bill._id, creditNoteId: pair.credit._id, returnedPairLineId: line._id, movementKind: 'purchase' } }, { session });
+    if (closed.modifiedCount !== 1) throw fail('تغير سطر الشراء المقابل؛ حدّث الصفحة وأعد المحاولة');
+    Object.assign(line, { lineStatus: 'ignored', coveredNote: note, billId: bill._id, creditNoteId: pair.credit._id, returnedPairLineId: pair.out._id, movementKind: 'purchase_refund',
+      matchedOriginalAmount: originalAmount, matchedOriginalCurrency: bill.currency });
+    await line.save({ session });
+    await require('./bankMerchants').learn(line, bill.vendorId, null, session);
+    await logAudit({ req, action: 'bank.returnedPurchase', model: 'AccountingBankStatementLine', docId: line._id,
+      after: { billId: bill._id, creditNoteId: pair.credit._id, pairLineId: pair.out._id } }, session);
+    return line;
+  }
   const selected = bill.lines.length === 1 ? bill.lines[0] : bill.lines.find(l => String(l._id) === String(input.billLineId));
   if (!selected || !['order', 'expense', 'trip', 'customs'].includes(selected.target)) throw fail('اختر بند الفاتورة الذي أُعيدت قيمته');
   const priorCredits = await SupplierBill.find({ originalBillId: bill._id, isCreditNote: true, status: 'posted' }).session(session).lean();
