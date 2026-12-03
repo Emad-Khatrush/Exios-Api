@@ -48,7 +48,13 @@ async function list(input = {}) {
   const generic = new Set((await require('../../models/documents').Vendor.find({ seedKey: { $in: require('./bankMatchValidation').GENERIC_VENDORS } }).distinct('_id')).map(String));
   if (input.partnerId && !mongoose.isValidObjectId(input.partnerId)) throw fail('العميل غير صالح');
   const customerOrders = input.partnerId ? await Order.distinct('_id', { user: input.partnerId }) : null;
-  const bills = await SupplierBill.find({ status: 'posted', isCreditNote: { $ne: true }, ...(customerOrders && { 'lines.orderId': { $in: customerOrders } }), ...(Object.keys(day).length ? { day } : {}) })
+  // The automatic proposal (`all`) needs only bills that can hold this refund: the line's own original
+  // currency and at least its amount (a smaller bill can neither be refunded by it nor carry its credit).
+  // Without this the 180 days hold over 1000 bills on the live data: the list was cut short and slow.
+  const knownOriginal = !!line?.originalCurrency || original.currency !== bank.currency;
+  // The picker's default view (matchable only) can never show those either; «all» keeps every bill
+  const proposalScope = (input.all === true || input.status !== 'all') && knownOriginal && original.amount > 0 ? { currency: original.currency, total: { $gte: original.amount - 0.0005 } } : {};
+  const bills = await SupplierBill.find({ status: 'posted', isCreditNote: { $ne: true }, ...proposalScope, ...(customerOrders && { 'lines.orderId': { $in: customerOrders } }), ...(Object.keys(day).length ? { day } : {}) })
     .sort({ day: -1 }).limit(1001).populate('vendorId', 'name').populate('lines.orderId', 'orderId').lean();
   const merchant = (await require('./bankMerchants').matcher(bank._id))(line || {});
   const refunds = await CustomerRefund.find({ status: 'posted', accountId: bank._id, ...(input.partnerId && { partnerId: input.partnerId }), ...(Object.keys(day).length ? { day } : {}) }).populate('orderId', 'orderId').lean();
@@ -79,7 +85,10 @@ async function list(input = {}) {
     const unreceivedExactCredit = known && original.currency === bill.currency
       && billCredits.some(c => c.currency === bill.currency && c.day <= line.day && Math.abs(Number(c.total) - Number(original.amount)) < 0.0005)
       && await payables.apBalance(payables.billKey(bill._id)) < 0;
-    const pair = !unreceivedExactCredit && line?._id && known && original.currency === bill.currency
+    // Checked only for a bill its credit notes return in full, at the refund's amount (credits already loaded)
+    const fullyReturned = Math.abs(billCredits.reduce((s, c) => s + Number(c.total), 0) - Number(bill.total)) < 0.0005
+      && Math.abs(Number(bill.total) - Number(original.amount)) < 0.0005;
+    const pair = !unreceivedExactCredit && fullyReturned && line?._id && known && original.currency === bill.currency
       ? await returnedPair(bill, line, Number(original.amount)) : null;
     rows.push({ _id: `bill:${bill._id}`, kind: 'bill', billId: bill._id, source: orders.length ? 'order' : 'direct', number: bill.number, day: bill.day,
       amount: bill.total, currency: bill.currency, vendorName: bill.vendorId?.name, vendorId: bill.vendorId?._id,
