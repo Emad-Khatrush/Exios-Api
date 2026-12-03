@@ -633,6 +633,13 @@ async function createEntryForLine(lineId, input, { session, req }) {
     const value = await paymentValue(input.manualBillMatch && !line.originalCurrency && knownOriginal.currency === bank.currency
       ? { ...line.toObject(), originalAmount: billAmount, originalCurrency: bill.currency } : line, bank, input, session);
     if (input.manualBillMatch && !line.originalCurrency && knownOriginal.currency === bank.currency && value.valuationSource === 'statement') value.valuationSource = 'invoice';
+    // A posted bill already has its value. With no dollars printed, the payment takes the day's rate
+    // (the operation's rate), not the account's book average: that gap is an exchange difference, not
+    // a cost (Kuveyt card 2026-12-03: average 38.74 against 50.5 TRY/$, refused as a 31% difference)
+    if (bill.status !== 'draft' && !['statement', 'invoice'].includes(value.valuationSource) && currencyOf(bank) !== 'USD') {
+      const dayUsd = (await value.rates.toUsd(Math.abs(line.amount), currencyOf(bank), line.day)) / 100;
+      if (dayUsd > 0) Object.assign(value, { usd: dayUsd, rate: value.paid / dayUsd, valuationSource: 'daily_rate' });
+    }
     if (bill.status === 'draft') {
       if (bill.paidImmediatelyFrom) throw fail('الفاتورة المسودة محددة للدفع الفوري؛ راجعها قبل ربط كشف البنك');
       await payables.updateDraftBill(bill._id, { ...(bill.currency !== 'USD' && { rate: billAmount / value.usd }) }, { session, req });
