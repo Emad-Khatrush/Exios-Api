@@ -1133,6 +1133,39 @@ async function deleteLine(lineId, { session, req }) {
   return { deleted: true };
 }
 
+// The original a refund line most likely returns: one recorded order refund of the same amount and
+// week, or one purchase bill line of the same amount. A bill already holding a credit note of this
+// very amount, not yet received, outweighs equal bills without one (owner 2026-12-03: 1688 bought
+// twice for 237.72 USD, the credit recorded on one bill; the card refund is that credit).
+async function refundProposalFor(bank, line) {
+  const amount = Math.abs(line.amount) / (10 ** ((await getConfig()).currencies.get(bank.currency)?.decimals ?? 2));
+  const found = await require('./bankRefund').list({ accountId: bank._id, statementAmount: amount, paid: amount,
+    day: line.day, description: line.description, originalAmount: line.originalAmount, originalCurrency: line.originalCurrency,
+    from: addDays(line.day, -180), to: line.day });
+  const original = found.original;
+  if (found.truncated || found.total !== found.results.length) return {};
+  const exactExisting = found.results.filter(candidate => candidate.kind === 'existing_refund'
+    && candidate.canMatch && !candidate.merchantMismatch && Math.abs(dayDistance(candidate.day, line.day)) <= 7);
+  const exactBills = found.results.flatMap(candidate => {
+    if (candidate.kind !== 'bill' || !candidate.canMatch || candidate.merchantMismatch || candidate.currency !== original?.currency) return [];
+    const lines = (candidate.refundLines || []).filter(l => Math.abs(Number(l.amount) - Number(original?.amount)) < 0.005);
+    if (candidate.hasUnreceivedCredit && candidate.refundLines?.length === 1) return [{ candidate, line: candidate.refundLines[0] }];
+    return lines.length === 1 ? [{ candidate, line: lines[0] }] : [];
+  });
+  const credited = exactBills.filter(b => b.candidate.hasUnreceivedCredit);
+  const billSummary = b => ({ refundSuggestion: { number: b.candidate.number, day: b.candidate.day, amount: b.candidate.amount, currency: b.candidate.currency,
+    vendorName: b.candidate.vendorName, orders: (b.candidate.orders || []).map(o => o.number), credit: !!b.candidate.hasUnreceivedCredit } });
+  if (exactExisting.length === 1 && exactBills.length === 0) return { suggestedRefundId: exactExisting[0].refundId,
+    refundSuggestion: { number: exactExisting[0].number, day: exactExisting[0].day, amount: exactExisting[0].amount, currency: exactExisting[0].currency, existingRefund: true,
+      orders: (exactExisting[0].orders || []).map(o => o.number) },
+    refundMatchReason: 'ريفاند واحد مسجل بنفس المبلغ والأسبوع على هذا الحساب.' };
+  if (exactExisting.length === 0 && credited.length === 1) return { suggestedBillId: credited[0].candidate.billId, suggestedRefundLineId: credited[0].line._id,
+    ...billSummary(credited[0]), refundMatchReason: 'فاتورة عليها إشعار دائن بنفس المبلغ لم يُقبض بعد؛ هذا السطر هو قبضه.' };
+  if (exactExisting.length === 0 && exactBills.length === 1) return { suggestedBillId: exactBills[0].candidate.billId, suggestedRefundLineId: exactBills[0].line._id,
+    ...billSummary(exactBills[0]), refundMatchReason: 'بند مشتريات واحد بنفس المبلغ والعملة وبتاريخ سابق.' };
+  return {};
+}
+
 // ---- Where each line goes ----
 
 // For every unmatched line: the account it most likely belongs to. A rule whose keyword is in the
@@ -1184,6 +1217,7 @@ async function suggestions(accountId, { lineIds, matchingSettings } = {}) {
     if (needsRefundReview(line, safetyGuess(line))) Object.assign(result[line._id], {
       ...guess(line), isRefund: true, source: 'refund', requiresConfirmation: true, refundAccount: guess(line).account, account: null, link: null,
       reason: 'مبلغ وارد من مورد مشتريات؛ راجع الفاتورة أو الريفاند الأصلي قبل الاعتماد',
+      ...(line.amount > 0 && await refundProposalFor(bank, line)),
     });
     result[line._id] = permittedHint(result[line._id], settings);
     result[line._id].tripCandidates = tripHints[index];
@@ -1440,27 +1474,7 @@ async function classifyRows(accountId, rows, matchingSettings) {
     const billed = doc.amount < 0 && (link || type === 'expense');
     // (money received from a vendor keeps the vendor the rule names)
     const vendorName = target.vendorName || (billed ? merchantOf(doc.description) || null : null);
-    let refundProposal = {};
-    if (identifiedRefund && doc.amount > 0) {
-      const amount = Math.abs(doc.amount) / (10 ** ((await getConfig()).currencies.get(account.currency)?.decimals ?? 2));
-      const refundCandidates = await require('./bankRefund').list({ accountId, statementAmount: amount, paid: amount,
-        day: doc.day, description: doc.description, originalAmount: doc.originalAmount, originalCurrency: doc.originalCurrency,
-        from: addDays(doc.day, -180), to: doc.day });
-      const original = refundCandidates.original;
-      const completeCandidateSet = !refundCandidates.truncated && refundCandidates.total === refundCandidates.results.length;
-      const exactExisting = completeCandidateSet ? refundCandidates.results.filter(candidate => candidate.kind === 'existing_refund'
-        && candidate.canMatch && !candidate.merchantMismatch && Math.abs(dayDistance(candidate.day, doc.day)) <= 7) : [];
-      const exactBills = completeCandidateSet ? refundCandidates.results.flatMap(candidate => {
-        if (candidate.kind !== 'bill' || !candidate.canMatch || candidate.merchantMismatch || candidate.currency !== original?.currency) return [];
-        const lines = (candidate.refundLines || []).filter(line => Math.abs(Number(line.amount) - Number(original?.amount)) < 0.005);
-        return lines.length === 1 ? [{ candidate, line: lines[0] }] : [];
-      }) : [];
-      if (exactExisting.length === 1 && exactBills.length === 0) refundProposal = { suggestedRefundId: exactExisting[0].refundId,
-        refundMatchReason: 'Found one recorded refund with the same amount, date, and card account.' };
-      else if (exactExisting.length === 0 && exactBills.length === 1) refundProposal = { suggestedBillId: exactBills[0].candidate.billId,
-        suggestedRefundLineId: exactBills[0].line._id,
-        refundMatchReason: 'Found one original purchase line with the same amount, currency, and an earlier date.' };
-    }
+    const refundProposal = identifiedRefund && doc.amount > 0 ? await refundProposalFor(account, doc) : {};
     const reviewTarget = tripHints[index].length ? { ...target, account: null, link: null, source: 'bill', requiresConfirmation: true,
       suggestedBillId: tripHints[index][0].billId, billCandidates: tripHints[index].map(candidate => ({ ...candidate, _id: candidate.billId })) } : target;
     return { status: twin ? 'maybeDuplicate' : 'new', entry: twin ? { _id: twin._id, number: twin.number, day: twin.day, description: twin.description, difference: twin.difference } : null, ...permittedHint(reviewTarget, settings), vendorName, tripCandidates: tripHints[index], ...refundProposal };
