@@ -171,15 +171,26 @@ const garantiCard = {
     if (!['TL', 'TRY', 'USD'].includes(currency)) return [];
     const statementCurrency = currency === 'TL' ? 'TRY' : currency;
     const cardNumber = (normalized.match(/Kart\s+Numaras[ıi]\s*([\d* ]{8,})/i) || [])[1]?.replace(/\s/g, '') || '';
+    // The movements run from the first "İşlem Tarihi" header (repeated on each page they continue
+    // on) to the summary box "EKSTRE ÖZET". Every dated line in between is read, whatever spending
+    // section (GİYİM, DİĞER, a new one) it sits under. Without the box: up to the last "Toplam".
     const transactionSection = normalized.split(/İşlem\s*Tarihi/i).slice(1).join('\n');
-    const transactionText = transactionSection.split(/(?:^|\n)\s*Toplam\s+[\d.,]+/i)[0] || '';
+    const summaryAt = transactionSection.search(/EKSTRE\s*ÖZET/i);
+    let transactionText = transactionSection;
+    if (summaryAt >= 0) transactionText = transactionSection.slice(0, summaryAt);
+    else {
+      const totals = [...transactionSection.matchAll(/(?:^|\n)\s*Toplam\s+[\d.,]+/gi)];
+      if (totals.length) transactionText = transactionSection.slice(0, totals[totals.length - 1].index);
+    }
     const months = { ocak: 1, şubat: 2, mart: 3, nisan: 4, mayıs: 5, haziran: 6, temmuz: 7, ağustos: 8, eylül: 9, ekim: 10, kasım: 11, aralık: 12 };
     const datePattern = /(?:^|\n)\s*(\d{1,2})\s+(Ocak|Şubat|Mart|Nisan|Mayıs|Haziran|Temmuz|Ağustos|Eylül|Ekim|Kasım|Aralık)\s*(\d{4})([^\r\n]*)/giu;
     const rows = [];
     for (const match of transactionText.matchAll(datePattern)) {
       const [, dayText, monthText, year, tail] = match;
-      const amountMatch = tail.match(/([+-]?)\s*(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2}|\d+\.\d{2})\s*$/);
+      // Garanti prints a credit (payment, refund) with its sign AFTER the amount: "237,72+"
+      const amountMatch = tail.match(/([+-]?)\s*(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2}|\d+\.\d{2})\s*([+-]?)\s*$/);
       if (!amountMatch) continue;
+      const sign = amountMatch[3] || amountMatch[1];
       const amount = trNumber(amountMatch[2]);
       if (!(amount > 0)) continue;
       let description = tail.slice(0, amountMatch.index).trim();
@@ -197,10 +208,12 @@ const garantiCard = {
       }
       const textLower = description.toLocaleLowerCase('tr');
       const isPayment = /ödeme|odeme|payment|teşekkür|tesekkur/.test(textLower);
-      const isRefund = !isPayment && /iade|iptal|refund|reversal|returned|chargeback|ters işlem|ters islem/.test(textLower);
+      // A credit to the card that is not a payment ("1688.com 237,72+") is money back from a seller
+      const credited = sign === '+' || sign === '-';
+      const isRefund = !isPayment && (credited || /iade|iptal|refund|reversal|returned|chargeback|ters işlem|ters islem/.test(textLower));
       // Card statements show purchases as positive and payments/credits as negative. The UI then
       // flips the statement sign to the normal account movement sign.
-      const printedSign = amountMatch[1] === '-' || isPayment || isRefund ? -1 : 1;
+      const printedSign = credited || isPayment || isRefund ? -1 : 1;
       const row = {
         day: `${year}-${String(months[monthText.toLocaleLowerCase('tr')]).padStart(2, '0')}-${dayText.padStart(2, '0')}`,
         description: description || (isPayment ? 'Garanti card payment' : isRefund ? 'Garanti card purchase refund' : 'Garanti card purchase'),
