@@ -1449,11 +1449,47 @@ module.exports.updateStatusOfOrder = async (req, res, next) => {
 }
 
 // Client Interface Controllers
+
+// "جاهزة للاستلام" for the customer is per package, as in the admin's "Ready to deliver"
+// (getUserPackagesOfOrdersAdmin): an order with a package that reached Libya and was not handed over
+// yet, not closed after a compensation and not hidden from the customer. The order's own status
+// (orderStatus) is set by hand and can be stale, so it is not used (owner 2026-12-08: the app showed
+// 43 packages where the admin showed 45). A stopped shipment shows under "blocked" instead.
+const readyPackageMatch = {
+  'status.arrivedLibya': true,
+  'status.received': { $ne: true },
+  'deliveredPackages.compensation.closed': { $ne: true },
+  'settings.visableForClient': { $ne: false },
+};
+const clientReadyFilter = {
+  isShipment: true, unsureOrder: false, isCanceled: false, shippingBlocked: { $ne: true },
+  paymentList: { $elemMatch: readyPackageMatch },
+};
+// The same test as an aggregation expression, for the tab counts
+const hasReadyPackage = {
+  $gt: [{
+    $size: {
+      $filter: {
+        input: { $ifNull: ['$paymentList', []] },
+        as: 'p',
+        cond: {
+          $and: [
+            { $eq: ['$$p.status.arrivedLibya', true] },
+            { $ne: ['$$p.status.received', true] },
+            { $ne: ['$$p.deliveredPackages.compensation.closed', true] },
+            { $ne: ['$$p.settings.visableForClient', false] },
+          ],
+        },
+      },
+    },
+  }, 0],
+};
+
 module.exports.getClientHomeData = async (req, res, next) => {
   try {
     const receivedOrders = await Orders.countDocuments({ user: req.user._id, isFinished: true, unsureOrder: false });
     // A shipment stopped by the office (prohibited goods) is neither active nor ready to collect
-    const readyForReceivement = await Orders.countDocuments({ user: req.user._id, unsureOrder: false, shippingBlocked: { $ne: true }, $or: [ { isPayment: true, orderStatus: 4 }, { isPayment: false, orderStatus: 3 } ] });
+    const readyForReceivement = await Orders.countDocuments({ ...clientReadyFilter, user: req.user._id });
     const activeOrders = await Orders.countDocuments({ user: req.user._id, isCanceled: false, unsureOrder: false, isFinished: false, shippingBlocked: { $ne: true } });
     const totalPaidInvoices = (await Orders.aggregate([
       { $match: { user: req.user._id, isCanceled: false, unsureOrder: false } },
@@ -1502,6 +1538,8 @@ module.exports.getOrdersForUser = async (req, res, next) => {
     } else if (type === 'blocked') {
       // Shipments the office stopped (prohibited goods): their own list, out of the active ones
       filter = { user: req.user._id, isCanceled: false, unsureOrder: false, isFinished: false, shippingBlocked: true };
+    } else if (type === 'readyForPickup') {
+      filter = { ...clientReadyFilter, user: req.user._id };
     } else {
       const queryType = getTapTypeQuery(type);
       if (CLIENT_TABS_WITHOUT_BLOCKED.includes(type)) queryType.shippingBlocked = { $ne: true };
@@ -1606,6 +1644,7 @@ module.exports.getOrdersForUser = async (req, res, next) => {
               ]
             }
           },
+          // Same test as the "readyForPickup" list (clientReadyFilter)
           readyForReceivement: {
             $sum: {
               $cond: [
@@ -1614,28 +1653,8 @@ module.exports.getOrdersForUser = async (req, res, next) => {
                     notBlocked,
                     { $eq: ["$unsureOrder", false] },
                     { $eq: ["$isCanceled", false] },
-                    {
-                      $or: [
-                        {
-                          $and: [
-                            { $eq: ["$isPayment", true] },
-                            { $eq: ["$orderStatus", 4] }
-                          ]
-                        },
-                        {
-                          $and: [
-                            { $eq: ["$isPayment", false] },
-                            { $eq: ["$orderStatus", 3] }
-                          ]
-                        }
-                      ]
-                    },
-                    {
-                      $or: [
-                        { $and: [{ $eq: ["$isPayment", true] }, { $eq: ["$isShipment", true] }] },
-                        { $and: [{ $eq: ["$isShipment", true] }, { $eq: ["$isPayment", false] }] }
-                      ]
-                    }
+                    { $eq: ["$isShipment", true] },
+                    hasReadyPackage
                   ]
                 },
                 1,
