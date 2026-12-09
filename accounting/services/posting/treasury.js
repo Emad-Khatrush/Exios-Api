@@ -61,7 +61,10 @@ async function createTransfer(input, { session, req }) {
   const rates = new RateBook(session);
   const feesFromSender = feesFrom && String(feesFrom._id) === String(from._id);
   const senderFeesMinor = feesFromSender ? feesMinor : 0;
-  const outUsd = await valueOut(from, fromMinor + senderFeesMinor, { day: input.day, docRate: input.rate, rates, ...(fromAdvance && { employeeId: input.employeeId }) });
+  // Currency sold for dollars (10,000 TRY → 200$): its two amounts are the operation's rate
+  const soldForDollars = isForeign(from) && to.currency && !isForeign(to) && !staffMoney && Number(input.toAmount) > 0;
+  const docRate = Number(input.rate) > 0 ? input.rate : soldForDollars ? Number(input.fromAmount) / Number(input.toAmount) : undefined;
+  const outUsd = await valueOut(from, fromMinor + senderFeesMinor, { day: input.day, docRate, rates, ...(fromAdvance && { employeeId: input.employeeId }) });
   let feesUsd = senderFeesMinor ? roundHalfAway((outUsd * senderFeesMinor) / (fromMinor + senderFeesMinor)) : 0;
   const sentUsd = outUsd - feesUsd;
 

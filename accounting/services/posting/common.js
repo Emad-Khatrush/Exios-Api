@@ -84,16 +84,32 @@ class RateBook {
   }
 }
 
-// USD value of money leaving `account`: the account's average rate while it has a balance in
-// that currency, otherwise the operation's rate. For a wallet pass partnerId (average per customer).
+// USD value of money leaving `account` (owner 2026-12-09):
+// 1. an operation with its own rate (`docRate`: typed, or implied by its two amounts) uses it;
+//    a staff member's custody/loan (employeeId) and a customer's wallet (partnerId) keep their
+//    average first: they come back at the rate they went out at (owner 2026-10-04);
+// 2. otherwise the account's average, from its balance on the operation's day, only while that
+//    balance is held (positive; a wallet's is a credit) and only for the part it covers; the rest,
+//    or a negative/empty/mixed balance (a statement not imported yet), goes at the day's rate;
+// 3. taking out the whole held balance takes out all its dollars: no dollars stay on 0 lira, and
+//    the real exchange difference shows on that operation.
 async function valueOut(account, foreignMinor, { day, docRate, rates, partnerId, employeeId }) {
   if (!isForeign(account)) return foreignMinor;
-  const balance = await getBalance(account._id, { partnerId, employeeId, session: rates.session });
-  const carried = valueOutflow(balance, foreignMinor);
-  const usd = carried !== null ? carried : await rates.toUsd(foreignMinor, currencyOf(account), day, docRate);
+  const currency = currencyOf(account);
+  const balance = await getBalance(account._id, { partnerId, employeeId, session: rates.session, ...(day && { upToDay: toDay(day) }) });
+  const sign = partnerId ? -1 : 1;
+  const held = { foreign: balance.foreign * sign, usd: balance.usd * sign };
+  const usable = held.foreign > 0 && held.usd > 0;
+  let usd;
+  if (usable && foreignMinor === held.foreign) usd = held.usd;
+  else if ((Number(docRate) > 0 && !partnerId && !employeeId) || !usable) usd = await rates.toUsd(foreignMinor, currency, day, docRate);
+  else {
+    const covered = Math.min(foreignMinor, held.foreign);
+    usd = valueOutflow(held, covered) + (foreignMinor > covered ? await rates.toUsd(foreignMinor - covered, currency, day, docRate) : 0);
+  }
   // The books are in dollar cents: an amount worth less than half a cent (a 0.21 lira fee) still
   // leaves at one cent while the account holds dollars to give, instead of moving nothing
-  if (usd === 0 && foreignMinor > 0 && balance.usd > 0) return 1;
+  if (usd === 0 && foreignMinor > 0 && held.usd > 0) return 1;
   return usd;
 }
 

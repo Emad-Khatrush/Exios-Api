@@ -115,6 +115,43 @@ const CHECKS = {
     return result('cashBoxes', 'error', 'خزينة برصيد سالب أو غير متسق', 'الخزينة لا تكون سالبة: حركة ناقصة (إيداع، تحويل) أو مسجلة على خزينة أخرى.', items);
   },
 
+  // Foreign money in a box/bank/card booked at a rate far (over 15%) from that day's rate (owner
+  // 2026-12-09: a warning, never a block). Catches an average gone wrong and a mistyped rate
+  // (25,000 TRY at 35 when the day was at 50). Revaluations (dollars only), cancelled entries and
+  // lines under 5$ are left out.
+  async farFromDayRate() {
+    const { accountsById, currencies } = await getConfig();
+    const foreign = [...accountsById.values()].filter((a) => a.isCash && !a.isGroup && a.currency && a.currency !== 'USD');
+    if (!foreign.length) return result('farFromDayRate', 'warn', 'مبالغ بعملة أجنبية مسجّلة بسعر بعيد عن سعر يومها', '', []);
+    const { CurrencyRate } = require('../../models');
+    const rates = await CurrencyRate.find({ currency: { $in: [...new Set(foreign.map((a) => a.currency))] } }).sort({ day: 1 }).lean();
+    const rateOn = (currency, day) => {
+      let found = null;
+      for (const r of rates) if (r.currency === currency && r.day <= day) found = r.rate;
+      return found;
+    };
+    const ids = foreign.map((a) => a._id);
+    const rows = await JournalEntry.aggregate([
+      { $match: { 'lines.accountId': { $in: ids }, status: 'posted', eventType: { $nin: ['FX_REVALUATION', 'CANCEL'] } } },
+      { $unwind: '$lines' }, { $match: { 'lines.accountId': { $in: ids } } },
+      { $project: { number: 1, day: 1, accountId: '$lines.accountId', usd: { $abs: { $subtract: ['$lines.debit', '$lines.credit'] } }, foreign: { $abs: { $ifNull: ['$lines.amountCurrency', 0] } } } },
+      { $match: { usd: { $gte: 500 }, foreign: { $gt: 0 } } },
+    ]);
+    const items = [];
+    for (const row of rows) {
+      const account = accountsById.get(String(row.accountId));
+      const dayRate = rateOn(account.currency, row.day);
+      if (!dayRate) continue;
+      const rate = (row.foreign / 10 ** (currencies.get(account.currency)?.decimals ?? 2)) / (row.usd / 100);
+      if (Math.abs(rate / dayRate - 1) <= 0.15) continue;
+      items.push({ label: `${row.number} · ${account.code} ${account.name}`, day: row.day, usd: row.usd,
+        note: `السعر ${Math.round(rate * 100) / 100} · سعر اليوم ${dayRate}`, url: `/accounting/entries/${row._id}` });
+    }
+    items.sort((a, b) => b.usd - a.usd);
+    return result('farFromDayRate', 'warn', 'مبالغ بعملة أجنبية مسجّلة بسعر بعيد عن سعر يومها',
+      'سعر مكتوب بالخطأ، أو متوسط حساب خرب (رصيد سالب أو كشف لم يُستورد). افتح القيد وتأكد من السعر؛ إن كان صحيحاً علّمه كمُراجَع.', items);
+  },
+
   // 13. The suspense account is not empty
   async suspense() {
     const roles = await roleIds(['migration_suspense']);
