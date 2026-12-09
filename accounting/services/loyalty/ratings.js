@@ -83,13 +83,44 @@ async function rate({ userId, orderIds, questions }, { now = new Date(), session
   const loyalty = require('./index');
   const off = await loyalty.isOff(userId, session);
   let points = 0;
+  // The orders rated together share one batch: staff see one review (2026-12-09)
+  const batch = new mongoose.Types.ObjectId();
   for (const { order, at } of rows) {
-    await OrderRating.create([{ user: userId, order: order._id, questions: answers }], { session });
+    await OrderRating.create([{ user: userId, order: order._id, questions: answers, batch }], { session });
     if (off || !earns(order, at, now)) continue;
     const gift = await loyalty.grantGift({ userId, points: POINTS_EACH, reason: REASON, eventKey: `RATING:${order._id}`, now }, session);
     if (gift) points += POINTS_EACH;
   }
   return { rated: rows.length, points };
+}
+
+// Staff see one review per submission (2026-12-09): each rating id -> its group. Ratings with a batch
+// group by it; older ones, saved one per order before the batch, group by customer and the same
+// answers when each was saved within a minute of the one before.
+const SAME_MOMENT_MS = 60 * 1000;
+const idOf = (v) => String(v?._id || v || "");
+function ratingGroups(list) {
+  const groups = new Map();
+  const last = new Map(); // customer + answers -> { key, time } of the latest older rating seen
+  const sorted = [...list].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  for (const r of sorted) {
+    const id = idOf(r);
+    if (r.batch) { groups.set(id, `B:${idOf(r.batch)}`); continue; }
+    const sign = idOf(r.user) + "|" + JSON.stringify((r.questions || []).map((q) => [q.name, q.value]));
+    const time = new Date(r.createdAt).getTime() || 0;
+    const prev = last.get(sign);
+    const key = prev && time - prev.time <= SAME_MOMENT_MS ? prev.key : `R:${id}`;
+    last.set(sign, { key, time });
+    groups.set(id, key);
+  }
+  return groups;
+}
+
+// How many reviews staff have not seen yet (from `since`): a submission counts once
+async function unseenCount(since) {
+  const rows = await OrderRating.find({ staffSeenAt: { $exists: false }, createdAt: { $gte: since } })
+    .select("user questions.name questions.value createdAt batch").lean();
+  return new Set(ratingGroups(rows).values()).size;
 }
 
 // Customers who received orders they can rate for points, told once per order: each order is claimed
@@ -134,4 +165,4 @@ async function remindOnce({ now = new Date() } = {}) {
   return { reminded };
 }
 
-module.exports = { POINTS_EACH, DAYS, REASON, deliveredAt, pendingFor, rate, remindDue };
+module.exports = { POINTS_EACH, DAYS, REASON, deliveredAt, pendingFor, rate, remindDue, ratingGroups, unseenCount };

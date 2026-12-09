@@ -328,18 +328,26 @@ exports.startSend = async (req, res, next) => {
   } catch (error) { next(error); }
 };
 
-// Edit a message before it goes, skip it, or put a failed one back in the queue
+// Edit a message before it goes, skip it (a failed one too), put a failed one back in the queue, or
+// send a sent one again (owner 2026-12-09). Once every message is sent or skipped the batch is done,
+// as if all were sent; a message put back in the queue opens a done batch again.
 exports.patchMessage = async (req, res, next) => {
   try {
     const batch = await loadDraft(req.params.id);
     const message = batch.messages.id(req.params.messageId);
     if (!message) throw new ErrorHandler(404, 'الرسالة غير موجودة');
-    if (message.status === 'sent') throw new ErrorHandler(409, 'أُرسلت هذه الرسالة');
     const { text, status } = req.body || {};
+    // A sent message only goes back in the queue to be sent again
+    if (message.status === 'sent' && status !== 'pending') throw new ErrorHandler(409, 'أُرسلت هذه الرسالة');
     if (text !== undefined) message.text = String(text).slice(0, 6000);
     if (status !== undefined) {
       if (!['pending', 'skipped'].includes(status)) throw new ErrorHandler(400, 'حالة غير صحيحة');
       Object.assign(message, { status, error: '' });
+    }
+    if (SENDABLE.includes(batch.status)) {
+      const open = batch.messages.some((m) => m.status === 'pending' || m.status === 'failed');
+      if (!open) batch.status = 'done';
+      else if (batch.status === 'done') batch.status = 'sending';
     }
     await batch.save();
     res.status(200).json(await view(batch));

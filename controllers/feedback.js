@@ -16,7 +16,8 @@ module.exports.unreadCounts = async (req, res, next) => {
     const OrderRating = require('../models/orderRating');
     const [feedback, ratings] = await Promise.all([
       Feedback.countDocuments({ unreadByStaff: true }),
-      OrderRating.countDocuments({ staffSeenAt: { $exists: false }, createdAt: { $gte: RATINGS_COUNTED_FROM } }),
+      // One submission for many orders counts once
+      require("../accounting/services/loyalty/ratings").unseenCount(RATINGS_COUNTED_FROM),
     ]);
     res.status(200).json({ feedback, ratings, total: feedback + ratings });
   } catch (error) {

@@ -24,6 +24,8 @@ const OrderRatingSchema = new Schema({
       required: true
     },
   }],
+  // The orders rated together in one go share it: staff see them as one review (2026-12-09)
+  batch: { type: Schema.Types.ObjectId, index: true },
   // When staff first saw it on the Reviews page (2026-11-27: a count of new ones beside «Reviews»)
   staffSeenAt: { type: Date },
 }, 

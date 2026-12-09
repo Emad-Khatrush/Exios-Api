@@ -2051,8 +2051,9 @@ module.exports.getClientOrder = async (req, res, next) => {
 module.exports.getRatings = async (req, res, next) => {
   try {
     const ordersRating = await OrderRating.find({}).populate(['user', 'order']).sort({ createdAt: -1 });
-
-    res.status(200).json(ordersRating);
+    // Each carries its group: the orders rated together show as one review (2026-12-09)
+    const groups = require('../accounting/services/loyalty/ratings').ratingGroups(ordersRating);
+    res.status(200).json(ordersRating.map((r) => ({ ...r.toJSON(), group: groups.get(String(r._id)) })));
   } catch (error) {
     console.log(error);
     return next(new ErrorHandler(404, error.message));
