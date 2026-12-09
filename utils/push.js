@@ -36,6 +36,9 @@ const getMessaging = () => {
 
 const isPushOn = () => !!getMessaging();
 
+// How many of a notification's customers the log keeps by name (a city or everyone: the count only)
+const USERS_KEPT = 20;
+
 // Tokens Firebase says are gone for good (app uninstalled, notifications turned off, logged out)
 const DEAD = ['messaging/registration-token-not-registered', 'messaging/invalid-registration-token', 'messaging/invalid-argument'];
 
@@ -51,9 +54,10 @@ const DEAD = ['messaging/registration-token-not-registered', 'messaging/invalid-
 // marketing's own notifications, the audience it was chosen by. Every send is logged.
 async function sendToUsers(userIds, message, log = {}) {
   await inbox.saveForUsers(userIds, message);
-  const customers = new Set((userIds || []).filter(Boolean).map(String)).size;
+  const unique = [...new Set((userIds || []).filter(Boolean).map(String))];
+  const customers = unique.length;
   const result = !getMessaging() || !customers ? { sent: 0, devices: 0 } : await sendTo({ user: { $in: userIds } }, message);
-  await logSend(message, result, { audience: { type: 'users' }, customers, ...log });
+  await logSend(message, result, { audience: { type: 'users' }, customers, users: unique.slice(0, USERS_KEPT), ...log });
   return result;
 }
 
@@ -67,12 +71,12 @@ async function sendToAll(message, log = {}) {
 }
 
 // Writes the log line of one send. Never throws: a log that can't be written never stops a notification.
-async function logSend({ title, body = '', url = '/home', tag = '' }, result, { kind = 'auto', audience, customers = 0, sentBy } = {}) {
+async function logSend({ title, body = '', url = '/home', tag = '' }, result, { kind = 'auto', audience, customers = 0, users = [], sentBy } = {}) {
   try {
     if (!title) return;
     await require('../models/pushLog').create({
       title: String(title).slice(0, 200), body: String(body || '').slice(0, 1000), url: String(url || '/home').slice(0, 300), tag: String(tag || '').slice(0, 100),
-      kind, audience, customers, sentBy, devices: result.devices || 0, sent: result.sent || 0, removed: result.removed || 0,
+      kind, audience, customers, users, sentBy, devices: result.devices || 0, sent: result.sent || 0, removed: result.removed || 0,
       pushOff: !getMessaging(), error: result.error || '',
     });
   } catch (error) {
@@ -109,4 +113,4 @@ async function sendTo(filter, { title, body, url = '/home', tag = '' }) {
   }
 }
 
-module.exports = { sendToUsers, sendToAll, isPushOn };
+module.exports = { sendToUsers, sendToAll, isPushOn, USERS_KEPT };

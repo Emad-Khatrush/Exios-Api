@@ -18,6 +18,8 @@ const pushLogSchema = new mongoose.Schema({
     codes: [String],
   },
   customers: { type: Number, default: 0 },
+  // The customers it went to, the first few only (owner 2026-12-09: the list shows code and name)
+  users: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
   // Phones it was sent to, reached, and found no longer valid (removed)
   devices: { type: Number, default: 0 },
   sent: { type: Number, default: 0 },

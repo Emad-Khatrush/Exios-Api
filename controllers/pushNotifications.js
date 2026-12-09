@@ -73,7 +73,8 @@ exports.list = async (req, res, next) => {
   try {
     const filter = ['manual', 'auto'].includes(req.query?.kind) ? { kind: req.query.kind } : {};
     const limit = Math.min(Math.max(Number(req.query?.limit) || 50, 1), 200);
-    const results = await PushLog.find(filter).sort({ createdAt: -1, _id: -1 }).limit(limit).populate('sentBy', 'firstName lastName').lean();
+    const results = await PushLog.find(filter).sort({ createdAt: -1, _id: -1 }).limit(limit)
+      .populate('sentBy', 'firstName lastName').populate('users', 'customerId firstName lastName').lean();
     res.status(200).json({ results, pushOn: push.isPushOn() });
   } catch (error) { next(error); }
 };
