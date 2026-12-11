@@ -153,7 +153,7 @@ module.exports.vendorStatement = handle(async (req, res) => {
     return { ...row, owed };
   });
   const openBills = await openBillsFor(vendor._id);
-  const currencyReport = await require('../services/vendorCurrencyReport').build(vendor._id, openBills, { showCanceled });
+  const currencyReport = await require('../services/vendorCurrencyReport').build(vendor._id, openBills, { showCanceled, ledgerRows: visibleRows });
   res.json({ vendor, movements: movements.reverse(), owed: rows.reduce((sum, row) => sum + row.line.credit - row.line.debit, 0), openBills,
     advance: -(await payables.apBalance(payables.advanceKey(vendor._id))), currencyReport, showCanceled });
 });

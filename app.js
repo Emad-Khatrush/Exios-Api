@@ -25,7 +25,6 @@ const errorHandler = require('./middleware/error');
 const { validatePhoneNumber, imageToBase64, replaceWords } = require('./utils/messages');
 const path = require('path');
 const os = require('os');
-const qrcode = require('qrcode-terminal');
 
 process.env.PUPPETEER_CACHE_DIR =
   process.env.PUPPETEER_CACHE_DIR || '/app/.cache/puppeteer';
@@ -94,6 +93,9 @@ const { Client, MessageMedia } = require('whatsapp-web.js');
 const { WhatsAppMongoStore, SafeRemoteAuth } = require('./utils/whatsappStore');
 const { chromeArgs, readChromeMemory } = require('./utils/whatsappChrome');
 const { startTimerCheck } = require('./utils/whatsappStart');
+const { alertDecision, memoryRetry, alertMessage } = require('./utils/whatsappWatch');
+const whatsappEvents = require('./utils/whatsappEvents');
+const { notifyOwners } = require('./utils/whatsappAlert');
 const { isAdmin, protect } = require('./middleware/check-auth');
 const { allow } = require('./middleware/permissions');
 const { generatePDF } = require('./utils/sender');
@@ -117,6 +119,9 @@ let whatsappHealthTimer = null; // while ready: is WhatsApp still connected?
 let whatsappStuckStarts = 0; // starts in a row that hung; after two the saved session is dropped
 let whatsappBadChecks = 0; // health checks in a row that were not CONNECTED
 let whatsappStatus = { state: 'starting', since: new Date() };
+// The last thing that went wrong, said in the owner's alert (owner 2026-12-11)
+let whatsappLastProblem = '';
+const whatsappProblem = (type, detail) => { whatsappLastProblem = detail; whatsappEvents.record(type, detail); };
 const setWhatsAppStatus = (state) => { if (whatsappStatus.state !== state) whatsappStatus = { state, since: new Date() }; };
 const WHATSAPP_START_TIMEOUT_MS = 4 * 60 * 1000;
 const WHATSAPP_HEALTH_EVERY_MS = 2 * 60 * 1000;
@@ -178,6 +183,7 @@ setInterval(() => logMemory('every 5 min'), 5 * 60 * 1000).unref();
 const WHATSAPP_DISABLED = process.env.WHATSAPP_DISABLED === '1';
 const WHATSAPP_CHROME_MAX_MB = Number(process.env.WHATSAPP_CHROME_MAX_MB) || 650;
 let whatsappStoppedForMemory = false;
+let whatsappMemoryStops = []; // when it was stopped for memory in the last hour (ms)
 // Every Chrome process counts: before 2026-11-27 only the one carrying the profile path did, so the
 // renderer holding the chats (most of the memory after a scan) was never seen
 const whatsappChromeMb = () => readChromeMemory().mb;
@@ -351,6 +357,7 @@ async function deleteWhatsAppSession(why) {
     clearTimeout(snapshotRefreshTimer);
     if (whatsappStore) await whatsappStore.delete({ session: 'RemoteAuth' });
     console.log(`WhatsApp saved session deleted (${why}) — the next start shows a new QR.`);
+    whatsappProblem('session-deleted', why);
   } catch (err) {
     console.error('Failed to delete WhatsApp session:', err);
   }
@@ -360,6 +367,7 @@ async function deleteWhatsAppSession(why) {
 async function restartWhatsApp(why, { dropSession = false } = {}) {
   if (isShuttingDown) return;
   console.log(`Restarting WhatsApp: ${why}`);
+  whatsappProblem('restart', why);
   whatsappGeneration += 1; // the old client's events and errors are ignored from here
   clearTimeout(whatsappStartTimer);
   clearInterval(whatsappHealthTimer);
@@ -414,10 +422,10 @@ function armWhatsAppStartTimer(gen, startedWithSession) {
       return;
     }
     whatsappStuckStarts += 1;
-    // Twice in a row from the saved session: that session is what hangs
-    const drop = startedWithSession && whatsappStuckStarts >= 2;
-    if (drop) whatsappStuckStarts = 0;
-    restartWhatsApp(`stuck: no QR and not ready after ${WHATSAPP_START_TIMEOUT_MS / 60000} minutes${drop ? ' (twice — dropping the saved session)' : ''}`, { dropSession: drop });
+    // The saved session is kept (owner 2026-12-11): a slow start (throttled Atlas, a hung Chrome) is no
+    // proof it is dead, and dropping it forced a new QR scan. Only WhatsApp saying the device is
+    // unlinked drops it; a start that keeps hanging is told to the owner, who can reset it.
+    restartWhatsApp(`stuck: no QR and not ready after ${WHATSAPP_START_TIMEOUT_MS / 60000} minutes (${whatsappStuckStarts} in a row)`);
   };
   whatsappStartTimer = setTimeout(check, WHATSAPP_START_TIMEOUT_MS);
 }
@@ -464,7 +472,41 @@ if (!WHATSAPP_DISABLED && process.platform === 'linux') {
     killChromeTree(old);
     killLeftoverWhatsAppChromes();
     isInitializingWhatsApp = false;
+    // It used to stay stopped until a restart or an admin's reset (a new QR): it may have stayed down a
+    // day (owner 2026-12-11). A new Chrome starts small: retried from the saved session after 10
+    // minutes, at most 3 stops an hour; past that it stays stopped and the owner is told.
+    whatsappMemoryStops.push(Date.now());
+    const { retryInMs } = memoryRetry({ stops: whatsappMemoryStops, now: Date.now() });
+    whatsappMemoryStops = whatsappMemoryStops.filter((at) => Date.now() - at < 60 * 60 * 1000);
+    whatsappProblem('stopped-memory', `Chrome ${mb} MB > ${WHATSAPP_CHROME_MAX_MB} MB${retryInMs ? '' : ' (3 times in an hour: stays stopped)'}`);
+    if (retryInMs) setTimeout(() => {
+      if (!whatsappStoppedForMemory || isShuttingDown) return;
+      whatsappStoppedForMemory = false;
+      console.log('WhatsApp: trying again after the stop for memory (saved session kept).');
+      initializeWhatsAppClient();
+    }, retryInMs).unref();
   }, 5000).unref();
+}
+
+// The owner is told in the client app when WhatsApp cannot send for 15 minutes, reminded every 3
+// hours, and told when it is back (owner 2026-12-11: it stayed down for days unnoticed). Checked
+// every minute; a short drop that comes back by itself says nothing.
+let whatsappDownSince = null;
+let whatsappAlertedAt = null;
+if (!WHATSAPP_DISABLED && !isQa && !isLocalAccountingTrial) {
+  setInterval(async () => {
+    if (isShuttingDown) return;
+    const now = Date.now();
+    if (isWhatsAppReady) whatsappDownSince = null;
+    else if (whatsappDownSince === null) whatsappDownSince = now;
+    const kind = alertDecision({ ready: isWhatsAppReady, downSince: whatsappDownSince, now, alertedAt: whatsappAlertedAt });
+    if (!kind) return;
+    whatsappAlertedAt = kind === 'up' ? null : now;
+    const message = alertMessage(kind, { state: whatsappStatus.state, reason: whatsappLastProblem, downSince: whatsappDownSince && new Date(whatsappDownSince) });
+    const result = await notifyOwners(message);
+    console.log(`WhatsApp alert to the owner (${kind}): ${result.customers} customer(s), ${result.sent || 0} device(s).`);
+    whatsappEvents.record('owner-alert', `${kind}: ${result.sent || 0} device(s)`);
+  }, 60 * 1000).unref();
 }
 
 // Builds a fresh Client and wires up all listeners. Safe to call repeatedly
@@ -487,7 +529,6 @@ async function initializeWhatsAppClient() {
   clearInterval(whatsappHealthTimer);
   setWhatsAppStatus('starting');
   let startedWithSession = false;
-  let droppedDeadSession = false;
   killLeftoverWhatsAppChromes();
 
   try {
@@ -525,21 +566,20 @@ async function initializeWhatsAppClient() {
 
     client.on('qr', (qr) => {
       if (gen !== whatsappGeneration) return;
+      // Said once per start, never drawn: the QR art (~30 lines every 20 s) filled Heroku's 1,500 log
+      // lines in minutes and wiped the reason of the disconnect (owner 2026-12-11). It is scanned
+      // from the admin's WhatsApp page.
       if (!shownQrThisClient) {
-        console.log('No usable saved WhatsApp session — QR scan required.');
+        const why = startedWithSession ? 'the saved session was not accepted' : 'no saved session';
+        console.log(`WhatsApp needs a QR scan (${why}) — scan it from the WhatsApp page of the admin.`);
         logMemory('WhatsApp QR');
+        whatsappProblem('qr', why);
       }
-      // Started from a saved session and still asked for a QR: that session is no longer linked
-      // (removed from the phone while the server was off). Drop it, so a restart does not restore it again.
-      if (startedWithSession && !droppedDeadSession) {
-        droppedDeadSession = true;
-        deleteWhatsAppSession('the saved session asks for a QR');
-      }
+      // A saved session that asks for a QR is kept (owner 2026-12-11): one such start is no proof the
+      // phone unlinked it (a backup restored half-way does it too), and a new scan replaces it anyway.
       shownQrThisClient = true;
       setWhatsAppStatus('qr');
-      console.log('Scan the QR code below to connect WhatsApp:');
       qrCodeData = qr;
-      qrcode.generate(qr, { small: true });
     });
 
     client.on('ready', () => {
@@ -553,6 +593,7 @@ async function initializeWhatsAppClient() {
       setWhatsAppStatus('ready');
       startWhatsAppHealthCheck(gen);
       logMemory('WhatsApp ready');
+      whatsappEvents.record('ready', shownQrThisClient ? 'new QR link' : 'restored from the saved session');
 
       if (shownQrThisClient) {
         console.log('WhatsApp client is ready (new QR link). Clean snapshot in 90s.');
@@ -599,7 +640,7 @@ async function initializeWhatsAppClient() {
       // Session is unusable — wipe it so the next attempt starts fresh with a new QR
       try {
         if (await whatsappStore.sessionExists({ session: 'RemoteAuth' })) {
-          await whatsappStore.delete({ session: 'RemoteAuth' });
+          await deleteWhatsAppSession(`authentication failure (${msg})`);
         }
       } catch (err) {
         console.error('Failed to delete broken session:', err);
@@ -610,6 +651,8 @@ async function initializeWhatsAppClient() {
     client.on('disconnected', async (reason) => {
       if (gen !== whatsappGeneration) return;
       console.log('WhatsApp client disconnected:', reason);
+      const disconnectedClient = client;
+      if (!isBackupRestart && !isShuttingDown) whatsappProblem('disconnected', String(reason));
       isWhatsAppReady = false;
       isInitializingWhatsApp = false;
       clearInterval(whatsappHealthTimer);
@@ -625,18 +668,20 @@ async function initializeWhatsAppClient() {
         // a hang or a Heroku restart keep the session and just reconnect.
         if (WHATSAPP_UNLINKED_REASONS.includes(reason)) {
           console.log(`WhatsApp device unlinked (${reason}) — deleting saved session from MongoDB.`);
-          clearTimeout(snapshotRefreshTimer);
-          await whatsappStore.delete({ session: 'RemoteAuth' });
+          await deleteWhatsAppSession(`device unlinked (${reason})`);
         }
       } catch (err) {
         console.error('Error while handling disconnect:', err);
       }
 
+      // This client only, and never waiting forever: a destroy() that hung left WhatsApp down until
+      // the next server restart (owner 2026-12-11), nothing else would start it again
       try {
-        await client.destroy();
+        await withTimeout(disconnectedClient.destroy(), 20000);
       } catch (err) {
-        // Client may already be torn down; ignore.
+        // Torn down already, or hung: its Chrome is killed below
       }
+      killChromeTree(disconnectedClient);
 
       setTimeout(initializeWhatsAppClient, 5000);
     });
@@ -660,6 +705,7 @@ async function initializeWhatsAppClient() {
       console.log('Chrome failed to start in --single-process mode; retrying WhatsApp in multi-process mode.');
     }
     whatsappFailedStarts += 1;
+    whatsappProblem('start-failed', String((error && error.message) || error).slice(0, 300));
     const delay = whatsappRetryDelay();
     console.log(`WhatsApp start failed ${whatsappFailedStarts} time(s) in a row; next try in ${Math.round(delay / 1000)}s.`);
     setTimeout(initializeWhatsAppClient, delay);
@@ -737,8 +783,9 @@ app.get('/api/get-qr-code', protect, staffOnly, (req, res) => {
 });
 
 // The link's state: 'ready', 'qr' (waiting for a scan), 'starting' or 'restarting', and since when
-app.get('/api/whatsapp/status', protect, staffOnly, (req, res) => {
-  res.status(200).json({ ...whatsappStatus, ready: isWhatsAppReady, hasQr: !!qrCodeData });
+app.get('/api/whatsapp/status', protect, staffOnly, async (req, res) => {
+  // What happened lately (disconnects, deleted sessions, QR, restarts), kept across restarts
+  res.status(200).json({ ...whatsappStatus, ready: isWhatsAppReady, hasQr: !!qrCodeData, events: await whatsappEvents.latest(30) });
 });
 
 // Admins: unlink the company number and start over with a new QR (the linked device is removed from
