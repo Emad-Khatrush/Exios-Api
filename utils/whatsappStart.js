@@ -17,4 +17,25 @@ function startTimerCheck({ armedAt, now, timeoutMs, restoring = false, restoredA
   return left <= 0 ? { due: true, waitMs: 0 } : { due: false, waitMs: left };
 }
 
-module.exports = { startTimerCheck, RECHECK_MS };
+// The clean-backup restart (close Chrome, snapshot, reconnect) runs once a day at 04:00 Libya time
+// (02:00 UTC, Libya has no summer time), when nobody sends. Every 6 hours before 2026-12-14: each
+// stuck start in three days came minutes after one, and the last ended with WhatsApp unlinking.
+const REFRESH_HOUR_UTC = 2;
+function nextSnapshotRefreshMs(now) {
+  const next = new Date(now);
+  next.setUTCHours(REFRESH_HOUR_UTC, 0, 0, 0);
+  if (next.getTime() <= now) next.setUTCDate(next.getUTCDate() + 1);
+  return next.getTime() - now;
+}
+
+// A start that hangs (stuckStarts = hung starts in a row before this one): first the usual 4 minutes and
+// an instant restart; then more time to load and a pause before the restart. On 2026-12-14 it was
+// restarted every 4 minutes from the same saved copy, and WhatsApp then logged the device out.
+const MIN = 60 * 1000;
+function stuckPolicy(stuckStarts) {
+  if (stuckStarts <= 0) return { timeoutMs: 4 * MIN, restartDelayMs: 3000 };
+  if (stuckStarts === 1) return { timeoutMs: 8 * MIN, restartDelayMs: 1 * MIN };
+  return { timeoutMs: 15 * MIN, restartDelayMs: 5 * MIN };
+}
+
+module.exports = { startTimerCheck, RECHECK_MS, nextSnapshotRefreshMs, stuckPolicy };

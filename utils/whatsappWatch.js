@@ -33,14 +33,33 @@ const STATE_TEXT = {
 };
 const libyaTime = (date) => new Date(date).toLocaleString('ar-LY', { timeZone: 'Africa/Tripoli', dateStyle: 'short', timeStyle: 'short' });
 
+// The reasons the server records, said in plain Arabic for the owner (2026-12-14: they came in
+// technical English). An unknown one is kept as it is.
+const REASON_TEXT = [
+  [/^stuck/i, 'علق أثناء التحميل ولم يتصل'],
+  [/Execution context was destroyed|navigation/i, 'صفحة واتساب ويب أعادت تحميل نفسها أثناء الدخول'],
+  [/^no saved session/i, 'لا توجد جلسة محفوظة — الواتساب فصل الجهاز أو حُذفت الجلسة'],
+  [/LOGOUT|UNPAIRED|unlinked/i, 'الواتساب فصل الجهاز المرتبط — يلزم مسح رمز QR'],
+  [/Chrome \d+ MB/i, 'الذاكرة على الخادم لم تكفِ الواتساب'],
+  [/reset by an admin/i, 'أعاده مشرف من لوحة الإدارة'],
+  [/saved session was not accepted/i, 'الجلسة المحفوظة لم تُقبل'],
+  [/server restarted/i, 'الخادم أعاد تشغيل نفسه'],
+  [/not connected for/i, 'انقطع الاتصال بالواتساب لعدة دقائق'],
+];
+function reasonText(reason) {
+  const text = String(reason || '');
+  const known = REASON_TEXT.find(([pattern]) => pattern.test(text));
+  return known ? known[1] : text;
+}
+
 // The push for the owner: what happened, why, since when
 function alertMessage(kind, { state, reason, downSince } = {}) {
   const tag = 'whatsapp-status';
   if (kind === 'up') return { title: '✅ الواتساب عاد يعمل', body: 'رسائل الواتساب تُرسل من جديد.', url: '/home', tag };
   const lines = [STATE_TEXT[state] || `الحالة: ${state}`];
-  if (reason) lines.push(`السبب: ${reason}`);
+  if (reason) lines.push(`السبب: ${reasonText(reason)}`);
   if (downSince) lines.push(`منذ: ${libyaTime(downSince)}`);
   return { title: kind === 'remind' ? '⚠️ تذكير: الواتساب ما زال مفصولاً' : '⚠️ الواتساب مفصول', body: lines.join('\n'), url: '/home', tag };
 }
 
-module.exports = { alertDecision, memoryRetry, alertMessage, ALERT_AFTER_MS, REMIND_EVERY_MS, RETRY_MS };
+module.exports = { alertDecision, memoryRetry, alertMessage, reasonText, ALERT_AFTER_MS, REMIND_EVERY_MS, RETRY_MS };

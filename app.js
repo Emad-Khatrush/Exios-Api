@@ -92,9 +92,10 @@ redisClient?.on('error', (err) => {
 const { Client, MessageMedia } = require('whatsapp-web.js');
 const { WhatsAppMongoStore, SafeRemoteAuth } = require('./utils/whatsappStore');
 const { chromeArgs, readChromeMemory } = require('./utils/whatsappChrome');
-const { startTimerCheck } = require('./utils/whatsappStart');
+const { startTimerCheck, stuckPolicy, nextSnapshotRefreshMs } = require('./utils/whatsappStart');
 const { alertDecision, memoryRetry, alertMessage } = require('./utils/whatsappWatch');
 const whatsappEvents = require('./utils/whatsappEvents');
+const whatsappWatchState = require('./utils/whatsappWatchState');
 const { notifyOwners } = require('./utils/whatsappAlert');
 const { isAdmin, protect } = require('./middleware/check-auth');
 const { allow } = require('./middleware/permissions');
@@ -123,7 +124,8 @@ let whatsappStatus = { state: 'starting', since: new Date() };
 let whatsappLastProblem = '';
 const whatsappProblem = (type, detail) => { whatsappLastProblem = detail; whatsappEvents.record(type, detail); };
 const setWhatsAppStatus = (state) => { if (whatsappStatus.state !== state) whatsappStatus = { state, since: new Date() }; };
-const WHATSAPP_START_TIMEOUT_MS = 4 * 60 * 1000;
+// The last step the current start reached, said when it hangs (owner 2026-12-14: why it hung was unknown)
+let whatsappStage = 'not started';
 const WHATSAPP_HEALTH_EVERY_MS = 2 * 60 * 1000;
 const WHATSAPP_BAD_CHECKS_LIMIT = 3; // ~6 minutes not connected, then a restart
 // Failed starts in a row: the next try waits 10s, 20s, 40s ... up to 5 minutes (2026-11-26: retrying
@@ -157,8 +159,20 @@ process.on('unhandledRejection', (reason) => {
     console.error('WhatsApp/Chrome error ignored (the server keeps running):', String((reason && reason.message) || reason).slice(0, 300));
     return;
   }
-  throw reason;
+  stopForError('unhandled rejection', reason);
 });
+// The server stops on any other error, as before, but says why in the WhatsApp event log first (owner
+// 2026-12-14: the server restarted twice in an hour and nothing said why). At most 3 s to write it.
+let stoppingForError = false;
+function stopForError(kind, error) {
+  console.error(`Server stopping (${kind}):`, error);
+  if (stoppingForError) return;
+  stoppingForError = true;
+  const text = `${kind}: ${String((error && (error.stack || error.message)) || error).slice(0, 400)}`;
+  Promise.race([whatsappEvents.record('server-crash', text), new Promise((r) => setTimeout(r, 3000))])
+    .finally(() => process.exit(1));
+}
+process.on('uncaughtException', (error) => stopForError('uncaught exception', error));
 // Where the dyno's memory goes, every 5 minutes and at WhatsApp's steps (2026-11-26: the dyno ran at
 // 1.5-2 GB of 1 GB): the API itself (rss, V8 heap, native buffers) and the WhatsApp Chromes (Linux)
 function logMemory(when) {
@@ -314,12 +328,14 @@ async function closeChromeCleanly(waClient) {
 // briefly close Chrome, snapshot the flushed profile locally (~1s), reconnect
 // from that snapshot (~20s offline), and upload it to Mongo in the background
 // — the upload takes minutes on this database, too long to wait for.
-const SNAPSHOT_REFRESH_MS = 6 * 60 * 60 * 1000;
+// Once a day at 04:00 Libya time (utils/whatsappStart.js nextSnapshotRefreshMs), every 6 hours before
+// 2026-12-14: each hung start in three days came minutes after one of these restarts.
 let snapshotRefreshTimer = null;
 
 async function cleanBackupAndReconnect() {
   if (isShuttingDown || !isWhatsAppReady || !client) return;
   console.log('Taking clean WhatsApp session snapshot (reconnecting in a few seconds)...');
+  whatsappEvents.record('backup-restart', 'daily clean backup: Chrome closed and reopened');
   logMemory('before snapshot');
   isBackupRestart = true;
   isWhatsAppReady = false;
@@ -348,7 +364,7 @@ function scheduleSnapshotRefresh() {
   snapshotRefreshTimer = setTimeout(async () => {
     await cleanBackupAndReconnect();
     scheduleSnapshotRefresh();
-  }, SNAPSHOT_REFRESH_MS);
+  }, nextSnapshotRefreshMs(Date.now()));
 }
 
 // Removes the saved session (local snapshot + MongoDB): the next start shows a new QR
@@ -364,7 +380,7 @@ async function deleteWhatsAppSession(why) {
 }
 
 // Closes the current client, whatever state it is in, and starts a new one
-async function restartWhatsApp(why, { dropSession = false } = {}) {
+async function restartWhatsApp(why, { dropSession = false, restartDelayMs = 3000 } = {}) {
   if (isShuttingDown) return;
   console.log(`Restarting WhatsApp: ${why}`);
   whatsappProblem('restart', why);
@@ -382,7 +398,9 @@ async function restartWhatsApp(why, { dropSession = false } = {}) {
   }
   if (dropSession) await deleteWhatsAppSession(why);
   isInitializingWhatsApp = false;
-  setTimeout(initializeWhatsAppClient, 3000);
+  const myGen = whatsappGeneration;
+  // A reset by an admin (or anything newer) during the pause starts its own client: this one is skipped
+  setTimeout(() => { if (myGen === whatsappGeneration) initializeWhatsAppClient(); }, restartDelayMs);
 }
 
 // The minutes after a QR scan are when the dyno ran out of memory (2026-11-26/27): logged closely,
@@ -399,22 +417,25 @@ function watchMemoryAfterScan(gen) {
   if (scanMemoryTimer.unref) scanMemoryTimer.unref();
 }
 
-// A start must reach a QR or 'ready' within WHATSAPP_START_TIMEOUT_MS (again after the QR is scanned)
+// A start must reach a QR or 'ready' in time (again after the QR is scanned)
 // The time is counted from the end of the saved session's download, never during it (2026-11-27: the
 // download took 6 minutes on throttled Atlas, the start was called stuck twice and the good session
 // was deleted)
+// After a hung start it gets more time and a pause before the restart (utils/whatsappStart.js
+// stuckPolicy, 2026-12-14: restarted every 4 minutes from the same saved copy, then WhatsApp unlinked).
 function armWhatsAppStartTimer(gen, startedWithSession) {
   clearTimeout(whatsappStartTimer);
   const armedAt = Date.now();
+  const { timeoutMs, restartDelayMs } = stuckPolicy(whatsappStuckStarts);
   let toldDownloading = false;
   const check = () => {
     if (gen !== whatsappGeneration || isWhatsAppReady || qrCodeData) return;
     const { due, waitMs } = startTimerCheck({
-      armedAt, now: Date.now(), timeoutMs: WHATSAPP_START_TIMEOUT_MS,
+      armedAt, now: Date.now(), timeoutMs,
       restoring: !!whatsappStore?.restoring, restoredAt: whatsappStore?.restoredAt || 0,
     });
     if (!due) {
-      if (whatsappStore?.restoring && !toldDownloading && Date.now() - armedAt >= WHATSAPP_START_TIMEOUT_MS) {
+      if (whatsappStore?.restoring && !toldDownloading && Date.now() - armedAt >= timeoutMs) {
         toldDownloading = true;
         console.log('WhatsApp start: still downloading the saved session from MongoDB — waiting for it (not counted as stuck).');
       }
@@ -425,9 +446,13 @@ function armWhatsAppStartTimer(gen, startedWithSession) {
     // The saved session is kept (owner 2026-12-11): a slow start (throttled Atlas, a hung Chrome) is no
     // proof it is dead, and dropping it forced a new QR scan. Only WhatsApp saying the device is
     // unlinked drops it; a start that keeps hanging is told to the owner, who can reset it.
-    restartWhatsApp(`stuck: no QR and not ready after ${WHATSAPP_START_TIMEOUT_MS / 60000} minutes (${whatsappStuckStarts} in a row)`);
+    // Where it stopped (Chrome / authenticated / loading N%), so the next hang says why
+    restartWhatsApp(
+      `stuck: no QR and not ready after ${timeoutMs / 60000} minutes (${whatsappStuckStarts} in a row; last step: ${whatsappStage}); next try in ${Math.round(restartDelayMs / 1000)}s`,
+      { restartDelayMs },
+    );
   };
-  whatsappStartTimer = setTimeout(check, WHATSAPP_START_TIMEOUT_MS);
+  whatsappStartTimer = setTimeout(check, timeoutMs);
 }
 
 // While ready, asks WhatsApp every 2 minutes whether it is still connected: unlinked → new QR;
@@ -491,17 +516,29 @@ if (!WHATSAPP_DISABLED && process.platform === 'linux') {
 // The owner is told in the client app when WhatsApp cannot send for 15 minutes, reminded every 3
 // hours, and told when it is back (owner 2026-12-11: it stayed down for days unnoticed). Checked
 // every minute; a short drop that comes back by itself says nothing.
+// Both are kept in MongoDB (utils/whatsappWatchState.js): in memory only, each server restart started
+// the outage again and sent a new "down" alert, three in an hour on 2026-12-14.
 let whatsappDownSince = null;
 let whatsappAlertedAt = null;
+let whatsappWatchLoaded = false;
 if (!WHATSAPP_DISABLED && !isQa && !isLocalAccountingTrial) {
   setInterval(async () => {
     if (isShuttingDown) return;
+    if (!whatsappWatchLoaded) {
+      if (mongoose.connection.readyState !== 1) return;
+      ({ downSince: whatsappDownSince, alertedAt: whatsappAlertedAt } = await whatsappWatchState.load());
+      whatsappWatchLoaded = true;
+    }
     const now = Date.now();
+    const before = `${whatsappDownSince}|${whatsappAlertedAt}`;
     if (isWhatsAppReady) whatsappDownSince = null;
     else if (whatsappDownSince === null) whatsappDownSince = now;
     const kind = alertDecision({ ready: isWhatsAppReady, downSince: whatsappDownSince, now, alertedAt: whatsappAlertedAt });
+    if (kind) whatsappAlertedAt = kind === 'up' ? null : now;
+    if (`${whatsappDownSince}|${whatsappAlertedAt}` !== before) {
+      await whatsappWatchState.save({ downSince: whatsappDownSince, alertedAt: whatsappAlertedAt });
+    }
     if (!kind) return;
-    whatsappAlertedAt = kind === 'up' ? null : now;
     const message = alertMessage(kind, { state: whatsappStatus.state, reason: whatsappLastProblem, downSince: whatsappDownSince && new Date(whatsappDownSince) });
     const result = await notifyOwners(message);
     console.log(`WhatsApp alert to the owner (${kind}): ${result.customers} customer(s), ${result.sent || 0} device(s).`);
@@ -529,6 +566,8 @@ async function initializeWhatsAppClient() {
   clearInterval(whatsappHealthTimer);
   setWhatsAppStatus('starting');
   let startedWithSession = false;
+  whatsappStage = 'opening Chrome';
+  let loadingRecorded = false;
   killLeftoverWhatsAppChromes();
 
   try {
@@ -578,6 +617,7 @@ async function initializeWhatsAppClient() {
       // A saved session that asks for a QR is kept (owner 2026-12-11): one such start is no proof the
       // phone unlinked it (a backup restored half-way does it too), and a new scan replaces it anyway.
       shownQrThisClient = true;
+      whatsappStage = 'QR shown';
       setWhatsAppStatus('qr');
       qrCodeData = qr;
     });
@@ -589,6 +629,7 @@ async function initializeWhatsAppClient() {
       isInitializingWhatsApp = false;
       whatsappStuckStarts = 0;
       whatsappFailedStarts = 0;
+      whatsappStage = 'ready';
       clearTimeout(whatsappStartTimer);
       setWhatsAppStatus('ready');
       startWhatsAppHealthCheck(gen);
@@ -610,17 +651,29 @@ async function initializeWhatsAppClient() {
       }
     });
 
+    // Each step of the start is kept in the event log (owner 2026-12-14: Heroku's log had rolled past
+    // the hang before anyone looked, and the event log could not say where it stopped)
     client.on('change_state', (state) => {
       console.log('WhatsApp state:', state);
+      if (gen !== whatsappGeneration) return;
+      whatsappStage = `state ${state}`;
+      whatsappEvents.record('state', String(state));
     });
 
     client.on('loading_screen', (percent, message) => {
       console.log('LOADING SCREEN', percent, message);
+      if (gen !== whatsappGeneration) return;
+      whatsappStage = `loading ${percent}%`;
+      // the first and the last only: it fires many times per start
+      if (!loadingRecorded || Number(percent) >= 100) whatsappEvents.record('loading', `${percent}% ${message || ''}`.trim());
+      loadingRecorded = true;
     });
 
     client.on('authenticated', () => {
       if (gen !== whatsappGeneration) return;
       console.log('WhatsApp authenticated');
+      whatsappStage = 'authenticated';
+      whatsappEvents.record('authenticated', shownQrThisClient ? 'after a QR scan' : 'with the saved session');
       // Scanned: the QR is used up, and loading the chats must also end in 'ready' in time
       qrCodeData = null;
       // After a scan, where the memory goes while WhatsApp Web loads the chats: every 15 s for 5 minutes
@@ -705,7 +758,7 @@ async function initializeWhatsAppClient() {
       console.log('Chrome failed to start in --single-process mode; retrying WhatsApp in multi-process mode.');
     }
     whatsappFailedStarts += 1;
-    whatsappProblem('start-failed', String((error && error.message) || error).slice(0, 300));
+    whatsappProblem('start-failed', `${String((error && error.message) || error).slice(0, 300)} (last step: ${whatsappStage})`);
     const delay = whatsappRetryDelay();
     console.log(`WhatsApp start failed ${whatsappFailedStarts} time(s) in a row; next try in ${Math.round(delay / 1000)}s.`);
     setTimeout(initializeWhatsAppClient, delay);
@@ -714,6 +767,9 @@ async function initializeWhatsAppClient() {
 
 db.once("open", () => {
   console.log('MongoDB connected');
+  // A start of the server (deploy, Heroku's daily restart, or after a crash/memory kill), so the event
+  // log shows it (2026-12-14: two restarts in an hour were found only from the dyno's uptime)
+  if (!isQa && !isLocalAccountingTrial) whatsappEvents.record('server-start', `dyno ${process.env.DYNO || 'local'}`);
   initAccounting();
   require('./controllers/goals').prepareGoals();
   // When a shipment moves on: to the customer's notifications page, and their phone when Firebase is set
@@ -729,6 +785,9 @@ async function shutdownWhatsAppClient(signal) {
   if (isShuttingDown) return;
   isShuttingDown = true;
   console.log(`${signal} received, shutting down...`);
+  // A clean stop (deploy, daily restart): a 'server-start' without this or a 'server-crash' before it
+  // means the server was killed (memory)
+  await Promise.race([whatsappEvents.record('server-stop', signal), new Promise((r) => setTimeout(r, 2000))]);
   clearTimeout(snapshotRefreshTimer);
   if (client) {
     await closeChromeCleanly(client);
