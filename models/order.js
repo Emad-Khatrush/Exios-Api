@@ -296,6 +296,25 @@ const orderSchema = new Schema({
       default: 'found'
     },
     missingDescription: String,
+    // Each time the package was reported lost (owner 2026-12-14), from the order page or a trip,
+    // and when it was found again. Staff only: never sent to the customer. Written only by
+    // controllers/packageLost.js; an order edit keeps what is stored (utils/packageMeasures.js)
+    lostHistory: {
+      type: [{
+        _id: false,
+        details: String,
+        source: { type: String, enum: ['order', 'trip'] },
+        tripId: { type: mongoose.Schema.Types.ObjectId, ref: 'Inventory' },
+        reportedAt: Date,
+        reportedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        reportedByName: String,
+        foundAt: Date,
+        foundBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        foundByName: String,
+        foundNote: String,
+      }],
+      default: undefined,
+    },
     settings: {
       visableForClient: {
         type: Boolean,

@@ -4,6 +4,7 @@ const orders = require('../controllers/orders');
 const ordersControl = require('../controllers/ordersControl');
 const xTracking = require('../controllers/xTracking');
 const shippingBlock = require('../controllers/shippingBlock');
+const packageLost = require('../controllers/packageLost');
 const { protect, isAdmin, isClient, allowAdminsAndAccountants, allowAdminsAndEmployee } = require('../middleware/check-auth');
 const { allow, anyStaff } = require('../middleware/permissions');
 const multer = require('multer');
@@ -69,6 +70,11 @@ router.route('/order/:id')
       .get(protect, anyStaff(allowAdminsAndEmployee), orders.getOrder)
       .put(protect, allow(['invoices_edit'], allowAdminsAndEmployee), orders.updateOrder)
       .delete(protect, isAdmin, orders.deleteOrder);
+
+// Lost packages (owner 2026-12-14): reported from the order page or a trip, found again with a
+// statement. Whoever handles trips or edits invoices
+router.put('/packages/lost', protect, allow(['inventory', 'invoices_edit'], allowAdminsAndEmployee), packageLost.reportLost);
+router.put('/packages/found', protect, allow(['inventory', 'invoices_edit'], allowAdminsAndEmployee), packageLost.markFound);
 
 router.route('/order/:id/package')
       .put(protect, allow(['invoices_edit', 'warehouse'], allowAdminsAndEmployee), orders.updateSinglePackage);

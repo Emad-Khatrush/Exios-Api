@@ -28,7 +28,10 @@ const STAGES = {
   blocked: { ...ACTIVE, shippingBlocked: true },
   // Marked "Not active order" on the invoice (unsureOrder): kept out of purchase follow-up
   notActive: { ...ACTIVE, unsureOrder: true },
+  // A package reported lost (owner 2026-12-14): finished orders too, until it is found
+  missing: { 'paymentList.mark': 'missing' },
 };
+const HAS_MISSING = { $in: ['missing', { $ifNull: ['$paymentList.mark', []] }] };
 const PAYMENT_FILTERS = {
   all: {}, paid: { paymentState: 'paid' }, unpaid: { paymentState: 'unpaid' },
   partial: { paymentState: 'partial' }, unknown: { paymentState: 'unknown' },
@@ -39,7 +42,7 @@ function counterGroup(withPayments) {
   return { $group: { _id: {
     finished: yes('isFinished'), purchase: yes('isPayment'), shipping: yes('isShipment'), problem: yes('hasProblem'), blocked: yes('shippingBlocked'), notActive: yes('unsureOrder'),
     waiting: { $and: [{ $eq: ['$unsureOrder', false] }, { $eq: ['$orderStatus', 0] }, { $eq: ['$isPayment', true] }, { $eq: ['$isCanceled', false] }] },
-    purchaseFollowUp: PURCHASE_FOLLOW_UP_RULE,
+    purchaseFollowUp: PURCHASE_FOLLOW_UP_RULE, missing: HAS_MISSING,
     ...(withPayments ? { payment: '$paymentState' } : {}),
   }, n: { $sum: 1 } } };
 }
@@ -52,6 +55,7 @@ function counterMatrix(rows, includeFinished = false) {
   const paymentCountsByStage = Object.fromEntries(Object.keys(STAGES).map(key => [key, emptyPayments()]));
   for (const { _id: flags, n } of rows) {
     const categories = flags.finished && !includeFinished ? ['finished'] : ['all'];
+    if (flags.missing) categories.push('missing');
     if (flags.finished && includeFinished) categories.push('finished');
     if (!flags.finished || includeFinished) {
       if (flags.purchase && flags.shipping) categories.push('combined');
@@ -151,11 +155,18 @@ async function attachTrips(orders) {
   });
 }
 
+// The open report of a lost package: what happened, who reported it and when
+function lostView(p) {
+  if (p.mark !== 'missing') return undefined;
+  const open = [...(p.lostHistory || [])].reverse().find((entry) => !entry.foundAt);
+  return { details: open?.details || p.missingDescription || '', reportedAt: open?.reportedAt, reportedByName: open?.reportedByName, source: open?.source };
+}
+
 function packageView(p) {
   const d = p.deliveredPackages || {};
   return { _id: p._id, tripId: p.tripId, trackingNumber: d.trackingNumber, arrivedAt: d.arrivedAt,
     weight: d.weight, chargeCents: packageChargeCents(p), received: !!p.status?.received,
-    arrivedLibya: !!p.status?.arrivedLibya, arrived: !!p.status?.arrived, mark: p.mark,
+    arrivedLibya: !!p.status?.arrivedLibya, arrived: !!p.status?.arrived, mark: p.mark, lost: lostView(p),
     images: (p.images || []).filter(image => image.path).map(({ _id, path, filename, fileType }) => ({ _id, path, filename, fileType })) };
 }
 
@@ -203,7 +214,7 @@ exports.list = async (req, res, next) => {
     if (countsOnly && req.query.countsPart === 'matrix') {
       const rows = await Order.aggregate([
         { $match: filter },
-        { $project: { isFinished: 1, isPayment: 1, isShipment: 1, hasProblem: 1, shippingBlocked: 1, unsureOrder: 1, orderStatus: 1, isCanceled: 1,
+        { $project: { isFinished: 1, isPayment: 1, isShipment: 1, hasProblem: 1, shippingBlocked: 1, unsureOrder: 1, orderStatus: 1, isCanceled: 1, 'paymentList.mark': 1,
           totalInvoice: 1, receivedUSD: 1, receivedLYD: 1, receivedShipmentUSD: 1, receivedShipmentLYD: 1,
           'paymentList.deliveredPackages.weight.total': 1, 'paymentList.deliveredPackages.exiosPrice': 1,
           'paymentList.deliveredPackages.domesticFee.usd': 1, 'paymentList.deliveredPackages.customsFee.usd': 1,
@@ -225,7 +236,7 @@ exports.list = async (req, res, next) => {
         _id: '$$image._id', path: '$$image.path', filename: '$$image.filename', fileType: '$$image.fileType',
       } } },
       paymentList: { $map: { input: { $ifNull: ['$paymentList', []] }, as: 'p', in: {
-        _id: '$$p._id', tripId: '$$p.tripId', status: '$$p.status', mark: '$$p.mark', deliveredPackages: {
+        _id: '$$p._id', tripId: '$$p.tripId', status: '$$p.status', mark: '$$p.mark', missingDescription: '$$p.missingDescription', lostHistory: '$$p.lostHistory', deliveredPackages: {
           trackingNumber: '$$p.deliveredPackages.trackingNumber', arrivedAt: '$$p.deliveredPackages.arrivedAt',
           weight: '$$p.deliveredPackages.weight', exiosPrice: '$$p.deliveredPackages.exiosPrice',
         }, images: { $map: { input: { $ifNull: ['$$p.images', []] }, as: 'image', in: {
@@ -241,6 +252,7 @@ exports.list = async (req, res, next) => {
       purchaseFollowUp: PURCHASE_FOLLOW_UP_RULE,
       unpaid: { $eq: ['$paymentState', 'unpaid'] }, partial: { $eq: ['$paymentState', 'partial'] },
       hasProblem: '$hasProblem', blocked: { $eq: ['$shippingBlocked', true] }, notActive: { $eq: ['$unsureOrder', true] }, finished: '$isFinished',
+      missing: HAS_MISSING,
     };
     const activeRule = search ? true : { $ne: [{ $ifNull: ['$isFinished', false] }, true] };
     let result;
@@ -262,7 +274,7 @@ exports.list = async (req, res, next) => {
       { $match: filter }, ...(financialFirst ? stages : []),
       { $facet: {
         ...(countsOnly ? {
-          counts: [{ $match: PAYMENT_FILTERS[payment] }, { $group: { _id: null, ...Object.fromEntries(Object.entries(countRules).map(([key, rule]) => [key, { $sum: { $cond: [key === 'finished' ? rule : { $and: [activeRule, rule] }, 1, 0] } }])) } }],
+          counts: [{ $match: PAYMENT_FILTERS[payment] }, { $group: { _id: null, ...Object.fromEntries(Object.entries(countRules).map(([key, rule]) => [key, { $sum: { $cond: [key === 'finished' || key === 'missing' ? rule : { $and: [activeRule, rule] }, 1, 0] } }])) } }],
           paymentCounts: [{ $match: stageFilters[stage] }, { $group: { _id: null, all: { $sum: 1 }, ...Object.fromEntries(Object.keys(PAYMENT_FILTERS).filter(key => key !== 'all').map(key => [key, { $sum: { $cond: [{ $eq: ['$paymentState', key] }, 1, 0] } }])) } }],
         } : {}),
         ...(countsOnly ? {} : { total: [{ $match: selection }, { $count: 'n' }],
@@ -279,7 +291,9 @@ exports.list = async (req, res, next) => {
       o.officeLabel = offices.get(o.placedAt)?.name || null;
       const all = (o.paymentList || []).sort((a, b) => {
         const time = p => new Date(p.deliveredPackages?.arrivedAt || 0).getTime() || 0;
-        return time(b) - time(a) || String(b._id).localeCompare(String(a._id));
+        // A missing package comes first, so it is among the three shown
+        const lost = p => (p.mark === 'missing' ? 1 : 0);
+        return lost(b) - lost(a) || time(b) - time(a) || String(b._id).localeCompare(String(a._id));
       });
       o.packages = all.slice(0, 3).map(packageView);
       // Show a matching tracking even when it is not among the newest three.
@@ -299,7 +313,7 @@ exports.packages = async (req, res, next) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) throw new ErrorHandler(400, 'رقم الطلبية غير صحيح');
     const order = await Order.findOne({ _id: req.params.id, isCanceled: { $ne: true } })
-      .select('paymentList._id paymentList.tripId paymentList.status paymentList.mark paymentList.images paymentList.deliveredPackages.trackingNumber paymentList.deliveredPackages.arrivedAt paymentList.deliveredPackages.weight paymentList.deliveredPackages.exiosPrice').lean();
+      .select('paymentList._id paymentList.tripId paymentList.status paymentList.mark paymentList.missingDescription paymentList.lostHistory paymentList.images paymentList.deliveredPackages.trackingNumber paymentList.deliveredPackages.arrivedAt paymentList.deliveredPackages.weight paymentList.deliveredPackages.exiosPrice').lean();
     if (!order) throw new ErrorHandler(404, 'الطلبية غير موجودة');
     const packages = (order.paymentList || []).sort((a, b) => (new Date(b.deliveredPackages?.arrivedAt || 0).getTime() || 0) - (new Date(a.deliveredPackages?.arrivedAt || 0).getTime() || 0) || String(b._id).localeCompare(String(a._id))).map(packageView);
     await attachTrips([{ packages }]);

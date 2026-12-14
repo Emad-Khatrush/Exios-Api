@@ -170,6 +170,11 @@ function keepDeliveryState(oldOrder, packages, { receivedByAdmin = false } = {})
     else delete pkg.freeShippingOffer;
     if (old?.freeShippingOffer?.enabled && pkg.deliveredPackages) pkg.deliveredPackages.exiosPrice = 0;
     pkg.status = { ...(pkg.status || {}), received: receivedByAdmin ? pkg.status?.received === true : !!old?.status?.received };
+    // Lost or found is reported on its own (controllers/packageLost.js): an order edit keeps it
+    if (old?.mark) pkg.mark = old.mark; else pkg.mark = 'found';
+    if (old?.missingDescription) pkg.missingDescription = old.missingDescription; else delete pkg.missingDescription;
+    if (old?.lostHistory?.length) pkg.lostHistory = old.lostHistory.map((entry) => (entry.toObject ? entry.toObject() : { ...entry }));
+    else delete pkg.lostHistory;
     // Set only by accounting (abandoned goods, a compensation): an order edit keeps what is stored
     if (pkg.deliveredPackages) {
       for (const field of ['abandoned', 'compensation']) {
