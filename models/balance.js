@@ -115,6 +115,15 @@ const balanceSchema = new mongoose.Schema({
     kind: { type: String, enum: ['cash', 'partner', 'order'] },
     accountId: { type: mongoose.Schema.Types.ObjectId, ref: 'AccountingAccount' },
   },
+  // Each change of the office that follows the debt (owner 2026-12-14). Only the follow-up moves:
+  // the journal entries already posted keep the office they were posted with.
+  officeHistory: [{
+    _id: false,
+    from: String,
+    to: String,
+    by: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    at: Date,
+  }],
   // Set when an admin/accountant closes a debt by hand (e.g. 0.1$ left over).
   // The written-off remainder is moved to a separate 'lost' balance.
   manualClosure: {

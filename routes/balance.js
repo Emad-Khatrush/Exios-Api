@@ -2,7 +2,7 @@ const express = require('express');
 
 const balance = require('../controllers/balance');
 const { protect, allowAdminsAndEmployee, isAdmin, allowAdminsAndAccountants } = require('../middleware/check-auth');
-const { allow, anyStaff } = require('../middleware/permissions');
+const { allow, anyStaff, staffKinds } = require('../middleware/permissions');
 const multer = require('multer');
 const upload = multer({
       storage: multer.memoryStorage(),
@@ -35,6 +35,9 @@ router.route('/balances/:id/paymentHistory/:paymentId')
 
 router.route('/balances/:id/confirmed')
       .put(protect, isAdmin, balance.confirmDebt)
+
+// The office that follows the debt: admin, accountant and cashier only (owner 2026-12-14)
+router.put('/balances/:id/office', protect, staffKinds(['accountant', 'cashier'], allowAdminsAndAccountants), balance.changeDebtOffice);
 
 router.route('/balances/:id/close')
       .put(protect, allow(['debts'], allowAdminsAndAccountants), balance.closeDebtManually)

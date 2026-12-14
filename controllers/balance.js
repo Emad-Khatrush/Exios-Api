@@ -14,6 +14,7 @@ const { emitAccountingEvent } = require('../accounting/services/events');
 const { runInTransaction } = require('../accounting/services/transaction');
 const { debtSource } = require('../accounting/services/moneyAccounts');
 const { assertOpenPeriod } = require('../accounting/services/periodGuard');
+const { officeCodes } = require('../utils/offices');
 
 module.exports.getBalances = async (req, res, next) => {
   try {
@@ -54,7 +55,7 @@ module.exports.getBalances = async (req, res, next) => {
         }
       }
     ]))[0]?.results
-    debts = await Balance.populate(debts, [{ path: "order" }, { path: "owner" }, { path: "createdBy" }, { path: "manualClosure.closedBy", select: "firstName lastName" }]);
+    debts = await Balance.populate(debts, [{ path: "order" }, { path: "owner" }, { path: "createdBy" }, { path: "manualClosure.closedBy", select: "firstName lastName" }, { path: "officeHistory.by", select: "firstName lastName" }]);
     await require('../accounting/services/reports/writeOffBalances').annotateDebts(debts);
 
     const credits = await Balance.find({ balanceType: 'credit' }).populate(['owner', 'order', 'createdBy']);
@@ -754,7 +755,7 @@ module.exports.searchForDebt = async (req, res, next) => {
       }
     )
     let debts = (await Balance.aggregate(query))[0]?.results;
-    debts = await Balance.populate(debts, [{ path: "owner" }, { path: "order" }, { path: "createdBy" }, { path: "manualClosure.closedBy", select: "firstName lastName" }]);
+    debts = await Balance.populate(debts, [{ path: "owner" }, { path: "order" }, { path: "createdBy" }, { path: "manualClosure.closedBy", select: "firstName lastName" }, { path: "officeHistory.by", select: "firstName lastName" }]);
     await require('../accounting/services/reports/writeOffBalances').annotateDebts(debts);
 
     res.status(200).json(debts);
@@ -817,6 +818,35 @@ module.exports.confirmDebt = async (req, res, next) => {
         user: req.user,
         details: { path: '/balances', status: 'updated', type: 'debt', actionId: String(debt._id) },
         changedFields: [{ label: 'Settlement approval', changedFrom: 'waitingApproval', changedTo: 'closed' }],
+      }], { session });
+      return debt;
+    });
+    res.status(200).json(result);
+  } catch (error) {
+    return next(new ErrorHandler(error.statusCode || 500, error.message));
+  }
+};
+
+// Move a debt to another office's follow-up (owner 2026-12-14). Nothing is posted: the entries
+// already in the books keep the office they were posted with; the change is kept on the debt.
+module.exports.changeDebtOffice = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) throw new ErrorHandler(400, 'Invalid debt id');
+    const office = String(req.body?.office || '').trim();
+    if (!office) throw new ErrorHandler(400, 'اختر المكتب');
+    if (!(await officeCodes()).includes(office)) throw new ErrorHandler(400, 'مكتب غير معروف');
+    const result = await runInTransaction(async (session) => {
+      const debt = await Balance.findOne({ _id: req.params.id, balanceType: 'debt' }).session(session);
+      if (!debt) throw new ErrorHandler(404, errorMessages.BALANCE_NOT_FOUND);
+      const from = debt.createdOffice;
+      if (from === office) throw new ErrorHandler(400, 'الدين تابع لهذا المكتب أصلاً');
+      debt.createdOffice = office;
+      debt.officeHistory.push({ from, to: office, by: req.user._id, at: new Date() });
+      await debt.save({ session });
+      await Activities.create([{
+        user: req.user,
+        details: { path: '/balances', status: 'updated', type: 'debt', actionId: String(debt._id) },
+        changedFields: [{ label: 'Debt office', changedFrom: from, changedTo: office }],
       }], { session });
       return debt;
     });

@@ -73,4 +73,26 @@ const allow = (keys, ...legacyGuards) => {
 // member with at least one permission
 const anyStaff = (...legacyGuards) => check((permissions) => permissions.length > 0, legacyGuards);
 
-module.exports = { allow, anyStaff, permissionsOf, isConfigured, hasFullAccess, PERMISSION_DENIED };
+// For an action given to kinds of staff, not to a permission (e.g. changing a debt's office: admin,
+// accountant and cashier, owner 2026-12-14): a configured staff member passes only when the type saved
+// for them in Settings > Permissions is one of `kinds`; an unconfigured one goes through the old guard(s)
+const staffKinds = (kinds, ...legacyGuards) => {
+  if (legacyGuards.some((guard) => typeof guard !== 'function')) throw new Error('A legacy guard given to staffKinds is not a function');
+  return async (req, res, next) => {
+    const user = req.user;
+    if (!user) return next(new ErrorHandler(404, errorMessages.USER_NOT_FOUND));
+    try {
+      if (await hasFullAccess(user)) return next();
+    } catch (error) {
+      return next(error);
+    }
+    if (isConfigured(user)) {
+      if (isStaff(user) && kinds.includes(user.staffAccess.kind)) return next();
+      return next(new ErrorHandler(403, PERMISSION_DENIED));
+    }
+    if (!legacyGuards.length) return next(new ErrorHandler(403, PERMISSION_DENIED));
+    return runGuards(legacyGuards, req, res, next);
+  };
+};
+
+module.exports = { allow, anyStaff, staffKinds, permissionsOf, isConfigured, hasFullAccess, PERMISSION_DENIED };
