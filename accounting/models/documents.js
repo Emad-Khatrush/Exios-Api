@@ -180,6 +180,11 @@ const SupplierPayment = mongoose.model('AccountingSupplierPayment', withLifecycl
   // The difference between what was paid and what the bills said, put on the bills' cost (USD
   // cents, + paid more, - paid less): the cost is what the money really cost (owner 2026-10-04)
   costDifferenceUsd: { type: Number, default: 0 },
+  // The trips whose cost the difference changed, shared again after the payment is saved (each
+  // once): sharing a trip goes through every order on it, too long to wait for inside the request
+  // (owner 2026-12-16: 4 air trips, 623 packages, timed out). Emptied as each is done; the hourly
+  // run finishes what a stopped server left (payables.runPendingSyncs).
+  pendingSync: { _id: false, tripIds: { type: [Schema.Types.ObjectId], default: undefined } },
   autoFromBillId: { type: Schema.Types.ObjectId, ref: 'AccountingSupplierBill' },
   isHistorical: { type: Boolean, default: false },
   migrationRunId: String,

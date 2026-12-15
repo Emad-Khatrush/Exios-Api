@@ -590,8 +590,9 @@ async function createPayment(input, { session, req, user, requireCurrency }) {
   await rates.lock();
   doc.entryId = entry._id;
   await doc.save({ session });
-  // The orders and trips whose cost changed take it into their recognised cost
-  if (doc.costDifferenceUsd) for (const bill of bills) await syncBillTargets(bill, { session, user: actor });
+  // The orders whose cost changed take it into their recognised cost now; the trips, each once,
+  // right after the payment is saved (owner 2026-12-16: sharing 4 trips here timed out)
+  if (doc.costDifferenceUsd) await syncCostDifference(doc._id, bills, { session, user: actor });
   // The reference of the transfer on the account's statement: matched on import (alone or with the
   // other operations of the same transfer)
   if (input.transactionReference && doc.fromAccountId) {
@@ -599,6 +600,51 @@ async function createPayment(input, { session, req, user, requireCurrency }) {
   }
   await logAudit({ req, user: actor, action: 'payment.post', model: 'AccountingSupplierPayment', docId: doc._id, after: doc }, session);
   return doc;
+}
+
+// The bills' targets after a payment with a cost difference is made or cancelled: the orders now,
+// the trips (each once) right after the transaction is saved, the payment keeping them until done
+async function syncCostDifference(paymentId, bills, { session, user }) {
+  const lines = bills.flatMap((bill) => bill.lines);
+  await syncBillTargets({ lines: lines.map((line) => ({ ...(line.toObject ? line.toObject() : line), tripId: undefined })) }, { session, user });
+  const tripIds = [...new Set(lines.map((line) => line.tripId).filter(Boolean).map(String))];
+  if (!tripIds.length) return;
+  await SupplierPayment.updateOne({ _id: paymentId }, { $addToSet: { 'pendingSync.tripIds': { $each: tripIds.map((id) => new mongoose.Types.ObjectId(id)) } } }, { session });
+  require('../transaction').afterCommit(session, () => finishPendingSync(paymentId, { user }));
+}
+
+// Shares again each trip a payment left waiting, one transaction per trip, taking it off the list
+// when done. Returns how many trips were shared.
+async function finishPendingSync(paymentId, { user } = {}) {
+  const { syncTrip } = require('../claims/sync');
+  const { runInTransaction } = require('../transaction');
+  const payment = await SupplierPayment.findById(paymentId).select('pendingSync').lean();
+  let done = 0;
+  for (const tripId of payment?.pendingSync?.tripIds || []) {
+    await runInTransaction(async (session) => {
+      await syncTrip(tripId, { session, user });
+      await SupplierPayment.updateOne({ _id: paymentId }, { $pull: { 'pendingSync.tripIds': tripId } }, { session });
+    });
+    done += 1;
+  }
+  return done;
+}
+
+// The hourly run: payments whose trips are still waiting a few minutes after they were saved (the
+// server stopped before it shared them)
+async function runPendingSyncs({ now = new Date() } = {}) {
+  const waiting = await SupplierPayment.find({ 'pendingSync.tripIds.0': { $exists: true }, createdAt: { $lte: new Date(now.getTime() - 5 * 60 * 1000) } }).select('_id').lean();
+  let trips = 0;
+  let failed = 0;
+  for (const { _id } of waiting) {
+    try {
+      trips += await finishPendingSync(_id);
+    } catch (error) {
+      failed += 1;
+      console.error(`[accounting] pending trip sync ${_id}: ${error.message}`);
+    }
+  }
+  return { trips, failed };
 }
 
 // Lines putting `difference` (USD cents, + or -) on the cost of the paid bills, shared by what was
@@ -689,5 +735,5 @@ async function createReceipt(input, { session, req, user }) {
 
 module.exports = {
   createReceipt, carriedValue, postBill, payableAccountFor,
-  syncBillTargets, apBalance, billKey, advanceKey, lockBillAllocation, createBill, updateDraftBill, postDraftBill, deleteDraftBill, createPayment, validateBillInput,
+  syncBillTargets, syncCostDifference, finishPendingSync, runPendingSyncs, apBalance, billKey, advanceKey, lockBillAllocation, createBill, updateDraftBill, postDraftBill, deleteDraftBill, createPayment, validateBillInput,
 };

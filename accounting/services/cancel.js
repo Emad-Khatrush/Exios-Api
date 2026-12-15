@@ -99,11 +99,9 @@ const RULES = {
         }
       }
       if (!payment.costDifferenceUsd) return;
-      const { syncBillTargets } = require('./posting/payables');
-      for (const allocation of payment.allocations) {
-        const bill = await docs.SupplierBill.findById(allocation.billId).session(context.session);
-        if (bill) await syncBillTargets(bill, { session: context.session, user: context.req?.user });
-      }
+      // Orders now, trips each once after the cancellation is saved (owner 2026-12-16: timed out)
+      const bills = (await docs.SupplierBill.find({ _id: { $in: payment.allocations.map((a) => a.billId) } }).session(context.session)).filter(Boolean);
+      await require('./posting/payables').syncCostDifference(payment._id, bills, { session: context.session, user: context.req?.user });
     },
   },
   AccountingSupplierReceipt: {

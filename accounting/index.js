@@ -45,6 +45,13 @@ function startDailyReconciliation() {
   const tick = async () => {
     // Loyalty points every hour, whatever the reconciliation does below
     await runLoyaltyJobs();
+    // Trips a supplier payment left to share again (the server stopped right after saving it)
+    try {
+      const result = await require('./services/posting/payables').runPendingSyncs();
+      if (result.trips || result.failed) console.log('[accounting] pending trip syncs', JSON.stringify(result));
+    } catch (error) {
+      console.error('[accounting] pending trip syncs:', error.message);
+    }
     try {
       const { getConfig } = require('./services/config');
       const { today } = require('./services/dates');
