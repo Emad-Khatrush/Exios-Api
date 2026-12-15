@@ -31,7 +31,7 @@ const LOTS = ['earn', 'add', 'restore'];
 const earnKey = (arKey) => `LOYALTY_EARN:${arKey}`;
 const oid = (value) => new mongoose.Types.ObjectId(String(value));
 // shipment and package method: which points offer a claim gets (promotions.js)
-const ORDER_FIELDS = 'orderId user placedAt createdAt isRemittance isCanceled loyalty paymentList._id paymentList.status.received shipment.method shipment.fromWhere paymentList.deliveredPackages.shipmentMethod paymentList.deliveredPackages.compensation.closed paymentList.deliveredPackages.weight paymentList.deliveredPackages.exiosPrice paymentList.freeShippingOffer';
+const ORDER_FIELDS = 'orderId user placedAt createdAt isRemittance isCanceled isFinished orderStatus loyalty paymentList._id paymentList.status.received shipment.method shipment.fromWhere paymentList.deliveredPackages.shipmentMethod paymentList.deliveredPackages.compensation.closed paymentList.deliveredPackages.weight paymentList.deliveredPackages.exiosPrice paymentList.freeShippingOffer';
 const WRITEOFF_EVENTS = ['CLAIM_WRITEOFF', 'WRITEOFF_RECOVERY'];
 
 // Orders placed from this day earn points (env LOYALTY_START_DATE, an ISO date). Unset or invalid:
@@ -110,8 +110,8 @@ const isEligibleOrder = (order, start = loyaltyStartDate()) => !!order && start 
   && !!order.createdAt && new Date(order.createdAt) >= start;
 
 // Where a claim stands: null (earns nothing), 'earned', or { points, waitingFor } where
-// waitingFor is 'payment' (still owed), 'delivery' (paid, package not delivered) or 'processing'
-// (paid and delivered: the next hourly run adds it)
+// waitingFor is 'payment' (still owed), 'purchase' (a paid purchase invoice whose order is not
+// bought yet), 'delivery' (paid, package not delivered) or 'processing' (the next hourly run adds it)
 function claimState({ arKey, order, ledger, redeemed, earned }) {
   const parsed = parseKey(arKey);
   if (!['purchase', 'shipment'].includes(parsed.kind) || parsed.domesticFee || parsed.customsFee) return null;
@@ -123,6 +123,9 @@ function claimState({ arKey, order, ledger, redeemed, earned }) {
   const points = earnPoints(base, parsed.kind === 'purchase' && !!order.isRemittance);
   if (points <= 0) return null;
   if ((ledger.open || 0) > 0) return { points, waitingFor: 'payment' };
+  // Owner, 2026-12-15 (order 4699-7527): an invoice still changes until the goods are bought, so it
+  // earns from "تم الشراء" (orderStatus 1) or later
+  if (parsed.kind === 'purchase' && !order.isFinished && !(Number(order.orderStatus) >= 1)) return { points, waitingFor: 'purchase' };
   if (parsed.kind === 'shipment') {
     const pkg = (order.paymentList || []).find((p) => String(p._id) === parsed.packageId);
     if (!pkg) return null;
@@ -373,7 +376,7 @@ function asEarned(movements) {
 // One order's points: earned, on the way, paid with points, or why it earns none
 async function orderLoyalty(orderId) {
   const order = await Order.findById(orderId).select(ORDER_FIELDS).lean();
-  const movements = asEarned(await LoyaltyPoint.find({ orderId: oid(orderId) }).select('kind points arKey promotion reearnOf sources').lean());
+  const movements = asEarned(await LoyaltyPoint.find({ orderId: oid(orderId) }).select('kind points arKey promotion reearnOf repriceOf pointsDue sources').lean());
   const sum = (kind) => movements.filter((m) => m.kind === kind).reduce((total, m) => total + m.points, 0);
   const pendingRows = order ? await pendingOf([order]) : [];
   const pending = pendingRows.reduce((total, row) => total + row.points, 0);
@@ -387,9 +390,11 @@ async function orderLoyalty(orderId) {
     const row = pendingRows.find((r) => r.arKey === arKey);
     if (earned > 0 || row) packages[String(pkg._id)] = { earned, pending: row ? row.points : 0, waitingFor: row ? row.waitingFor : null };
   }
+  // Taken back because the invoice was lowered after it earned (owner, 2026-12-15)
+  const lowered = movements.filter((m) => m.kind === 'deduct' && m.repriceOf).reduce((total, m) => total + (m.pointsDue || 0), 0);
   return {
     packages,
-    earned: Math.max(sum('earn') - sum('revoke'), 0),
+    earned: Math.max(sum('earn') - sum('revoke') - lowered, 0),
     pending,
     redeemed: Math.max(sum('redeem') - sum('restore'), 0),
     noPoints: order?.loyalty?.noPoints ? { reason: order.loyalty.reason || '' } : null,
@@ -693,7 +698,10 @@ async function clawBackSpent(lotId, session, now = new Date()) {
   if (await LoyaltyPoint.exists({ eventKey }).session(session)) return 0;
   const lot = await LoyaltyPoint.findById(lotId).select('user office orderId').session(session).lean();
   if (!lot) return 0;
-  const spent = await spentOf(lot._id, session);
+  // What a lowered invoice already took for this lot from the rest of the balance is not taken twice
+  const repriced = (await LoyaltyPoint.find({ kind: 'deduct', repriceOf: lot._id }).select('sources').session(session).lean())
+    .flatMap((m) => m.sources || []).filter((src) => String(src.lotId) !== String(lot._id)).reduce((sum, src) => sum + src.points, 0);
+  const spent = (await spentOf(lot._id, session)) - repriced;
   if (!(spent > 0)) return 0;
   await lockWalletOwner(lot.user, session);
   const lots = await spendableLots(lot.user, now, session);
@@ -1562,6 +1570,85 @@ async function expireDue({ now = new Date() } = {}) {
   return { expired, failed };
 }
 
+// ---- An invoice lowered after it earned (owner, 2026-12-15, order 4699-7527) ----
+// The hourly job compares each earned claim with what it is worth now. When it is worth fewer points
+// (the invoice was lowered or partly written off), the difference is taken back with the earn's own
+// multiplier: from what is left of the earn first, then from the rest of the balance, oldest lots
+// first, never below 0 and the wallet never touched. One 'deduct' movement per change
+// (LOYALTY_REPRICE:<earn>:<n>, repriceOf the earn, basePoints the level points it removes, pointsDue
+// what it was owed to take), with its entry like a staff deduction. Claims owed again or moved to
+// another customer are left to owedDue, cancelled ones to settleOrders.
+const REPRICE_REASON = 'تعديل قيمة الفاتورة بعد احتساب النقاط';
+const repriceKey = (earnId, n) => `LOYALTY_REPRICE:${earnId}:${n}`;
+
+async function repriceClaim(earnId, now, session) {
+  const earn = await LoyaltyPoint.findOne({ _id: earnId, kind: 'earn' }).session(session).lean();
+  if (!earn?.arKey) return null;
+  const order = await Order.findById(earn.orderId).select(ORDER_FIELDS).session(session).lean();
+  if (!order || !isEligibleOrder(order) || String(order.user) !== String(earn.user)) return null;
+  if (await LoyaltyPoint.exists({ $or: [{ kind: 'add', reearnOf: earn._id }, { kind: 'revoke', 'sources.lotId': earn._id }] }).session(session)) return null;
+  const ledger = (await claimLedger({ $in: [earn.arKey] }, session)).get(earn.arKey);
+  const redeemed = (await redeemedOn([earn.arKey], session)).get(earn.arKey);
+  const state = claimState({ arKey: earn.arKey, order, ledger, redeemed, earned: false });
+  // Worth nothing now (billed back to 0): taken back in full
+  const worth = state && state !== 'earned' && state.waitingFor === 'processing' ? state.points : (ledger && ledger.billed <= 0 ? 0 : null);
+  if (worth === null) return null;
+  const base = Number.isFinite(earn.basePoints) ? earn.basePoints : earn.points;
+  const before = await LoyaltyPoint.find({ kind: 'deduct', repriceOf: earn._id }).select('basePoints pointsDue').session(session).lean();
+  const standingBase = base - before.reduce((sum, m) => sum + (m.basePoints || 0), 0);
+  if (worth >= standingBase) return null;
+  const standingPoints = earn.points - before.reduce((sum, m) => sum + (m.pointsDue || 0), 0);
+  const due = Math.max(standingPoints - Math.floor((worth * earn.points) / Math.max(base, 1)), 0);
+  await lockWalletOwner(earn.user, session);
+  const lots = await spendableLots(earn.user, now, session);
+  const own = lots.find((lot) => String(lot._id) === String(earn._id));
+  const fromOwn = Math.min(own?.remaining || 0, due);
+  const others = lots.filter((lot) => lot !== own);
+  const fromOthers = Math.min(due - fromOwn, others.reduce((sum, lot) => sum + lot.remaining, 0));
+  const sources = [...(fromOwn > 0 ? [{ lotId: earn._id, points: fromOwn }] : []), ...(fromOthers > 0 ? takeOldest(others, fromOthers) : [])];
+  for (const { lotId, points } of sources) {
+    const result = await LoyaltyPoint.updateOne({ _id: lotId, remaining: { $gte: points } }, { $inc: { remaining: -points } }, { session });
+    if (result.modifiedCount !== 1) throw new Error('Loyalty lot changed concurrently; retry the transaction');
+  }
+  const [created] = await LoyaltyPoint.create([{ user: earn.user, kind: 'deduct', points: fromOwn + fromOthers, sources, office: earn.office || DEFAULT_ADJUST_OFFICE,
+    orderId: earn.orderId, arKey: earn.arKey, reason: REPRICE_REASON, repriceOf: earn._id, basePoints: standingBase - worth, pointsDue: due,
+    eventKey: repriceKey(earn._id, before.length + 1) }], { session });
+  if (created.points > 0 && (await getConfig()).settings?.liveEnabled) await postAdjustEntry(created.toObject(), session);
+  // The level counts the lowered points: it may drop back at its next review (levels.reviewDue)
+  return 'lowered';
+}
+
+// The hourly job: every earned claim of the last two years, checked against what it is worth now
+async function repriceDue({ now = new Date() } = {}) {
+  const since = new Date(now.getTime() - OWED_WINDOW_DAYS * DAY_MS);
+  const earns = await LoyaltyPoint.find({ kind: 'earn', earnedAt: { $gte: since } }).select('_id arKey basePoints points').lean();
+  let lowered = 0;
+  let failed = 0;
+  if (!earns.length) return { lowered, failed };
+  const keys = [...new Set(earns.map((e) => e.arKey))];
+  const ledger = await claimLedger({ $in: keys });
+  const redeemed = await redeemedOn(keys);
+  const remittance = new Set((await Order.find({ _id: { $in: [...new Set(earns.map((e) => parseKey(e.arKey).orderId))].filter((id) => mongoose.isValidObjectId(id)) }, isRemittance: true })
+    .select('_id').lean()).map((o) => String(o._id)));
+  // Worth as many points as they stand for (claimState's count): skipped without a transaction
+  const settled = new Map((await LoyaltyPoint.aggregate([{ $match: { kind: 'deduct', repriceOf: { $in: earns.map((e) => e._id) } } },
+    { $group: { _id: '$repriceOf', base: { $sum: '$basePoints' } } }])).map((r) => [String(r._id), r.base]));
+  for (const earn of earns) {
+    const row = ledger.get(earn.arKey);
+    const standing = (Number.isFinite(earn.basePoints) ? earn.basePoints : earn.points) - (settled.get(String(earn._id)) || 0);
+    const parsed = parseKey(earn.arKey);
+    const worth = row ? earnPoints(row.billed - Math.max(row.writtenOff || 0, 0) - (redeemed.get(earn.arKey) || 0), parsed.kind === 'purchase' && remittance.has(parsed.orderId)) : 0;
+    if (worth >= standing) continue;
+    try {
+      if (await runInTransaction((session) => repriceClaim(earn._id, now, session))) lowered += 1;
+    } catch (error) {
+      failed += 1;
+      console.error(`[loyalty] reprice ${earn.arKey}: ${error.message}`);
+    }
+  }
+  return { lowered, failed };
+}
+
 // The hourly job: orders marked "no points" or cancelled lose their unspent earned points, and
 // cancelled orders give back the points paid on them. One transaction per order; an order that
 // fails is logged and skipped. Not limited to LOYALTY_START_DATE: it acts on whatever movements exist.
@@ -1620,7 +1707,7 @@ const moneyUsdCents = (amount, currency, rate) => {
 
 module.exports = {
   moneyUsdCents,
-  awardDue, summaryOf, orderLoyalty, redeemedByPart, orderRedemptions, cancelRedemption, redeemQuote, redeem, packagesQuote, redeemPackages, pointsPaidOnPackages, expireDue, settleOrders, setNoPoints,
+  awardDue, repriceDue, REPRICE_REASON, summaryOf, orderLoyalty, redeemedByPart, orderRedemptions, cancelRedemption, redeemQuote, redeem, packagesQuote, redeemPackages, pointsPaidOnPackages, expireDue, settleOrders, setNoPoints,
   pointsOfPayment, redeemInPayment, adjust, customersWithPoints, overview, historyOf, ordersPointsOf, HISTORY_PAGE_SIZE, HISTORY_TYPES,
   claimLedger, claimState, earnKey, loyaltyStartDate, grantGift, holdGift, giftPoints, giftsDue, giftsWaitingOf, giftsReport, releaseGiftsFor, heldGiftKey, GIFT_HOLD_DAYS, earnStillValid, takeBackLot, clawBackSpent, CLAWBACK_REASON, owedDue, OWED_REASON, REEARN_REASON, MOVED_OUT_REASON, MOVED_IN_REASON, levelsOf, isEligibleOrder, isOff, setOff, OFF_REASON,
 };

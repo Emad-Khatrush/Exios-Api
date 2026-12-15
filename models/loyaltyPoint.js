@@ -7,7 +7,9 @@ const Schema = mongoose.Schema;
 const loyaltyPointSchema = new Schema({
   user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   kind: { type: String, enum: ['earn', 'add', 'restore', 'redeem', 'deduct', 'expire', 'revoke'], required: true },
-  points: { type: Number, required: true, min: 1, validate: { validator: Number.isInteger, message: 'points must be a whole number' } },
+  // A deduct for a lowered invoice may take 0 when the balance had nothing left (it still records the change)
+  points: { type: Number, required: true, min: 0, validate: [{ validator: Number.isInteger, message: 'points must be a whole number' },
+    { validator(v) { return v >= 1 || (this.kind === 'deduct' && !!this.repriceOf); }, message: 'points must be at least 1' }] },
   // An earn only: the points before the level's multiplier (what counts toward the level) and the
   // level the customer had when it was earned
   basePoints: Number,
@@ -20,6 +22,11 @@ const loyaltyPointSchema = new Schema({
   // An add only: the points of this earn given back after its claim, owed again, was paid again
   // (owner, 2026-11-20). See owedDue in accounting/services/loyalty/index.js
   reearnOf: { type: Schema.Types.ObjectId, ref: 'LoyaltyPoint' },
+  // A deduct only: the earn whose invoice was lowered after it earned (owner, 2026-12-15). basePoints
+  // then holds the level points it removes and pointsDue the points it was owed to take (points is
+  // what the balance could give). See repriceDue in accounting/services/loyalty/index.js
+  repriceOf: { type: Schema.Types.ObjectId, ref: 'LoyaltyPoint' },
+  pointsDue: Number,
   arKey: String,
   orderId: { type: Schema.Types.ObjectId, ref: 'Order' },
   office: String,

@@ -37,11 +37,17 @@ async function levelPointsOf(userIds, { now = new Date(), session } = {}) {
   const orderIds = [...new Set(lots.filter((lot) => lot.orderId && (lot.kind === 'earn' || lot.reearnOf)).map((lot) => String(lot.orderId)))];
   const voided = new Set(orderIds.length ? (await Order.find({ _id: { $in: orderIds.map(oid) }, $or: [{ isCanceled: true }, { isDeleted: true }, { 'loyalty.noPoints': true }] })
     .setOptions({ withDeleted: true }).select('_id').session(session || null).lean()).map((o) => String(o._id)) : []);
+  // An invoice lowered after it earned (owner, 2026-12-15): its earn counts the lowered points
+  const lowered = new Map();
+  for (const m of await LoyaltyPoint.find({ kind: 'deduct', repriceOf: { $in: lots.filter((lot) => lot.kind === 'earn').map((lot) => lot._id) } })
+    .select('repriceOf basePoints').session(session || null).lean()) {
+    lowered.set(String(m.repriceOf), (lowered.get(String(m.repriceOf)) || 0) + (m.basePoints || 0));
+  }
   for (const lot of lots) {
     if (revoked.has(String(lot._id))) continue;
     if ((lot.kind === 'earn' || lot.reearnOf) && voided.has(String(lot.orderId))) continue;
     const key = String(lot.user);
-    const counted = lot.kind === 'add' ? lot.levelPoints : (Number.isFinite(lot.basePoints) ? lot.basePoints : lot.points);
+    const counted = lot.kind === 'add' ? lot.levelPoints : Math.max((Number.isFinite(lot.basePoints) ? lot.basePoints : lot.points) - (lowered.get(String(lot._id)) || 0), 0);
     result.set(key, result.get(key) + counted);
   }
   return result;
