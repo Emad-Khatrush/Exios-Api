@@ -236,6 +236,10 @@ router.get('/vouchers/:entryId', can('entries', 'entries_view', 'treasury', 'pay
 
 router.get('/close/month', P.closing, statements.monthChecklist);
 router.post('/close/month', P.closing, statements.closeMonth);
+// Typed month-end rates come as a JSON object in the query: {"LYD":9.9}
+const parseRates = (value) => { try { const parsed = typeof value === 'string' ? JSON.parse(value) : value; return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}; } catch (e) { return {}; } };
+router.get('/close/month/valuation', P.closing, handle(async (req, res) => res.json(await require('./services/monthEndValuation').preview({ month: req.query.month, day: req.query.day, rates: parseRates(req.query.rates) }))));
+router.post('/close/month/valuation', P.closing, handle(async (req, res) => res.json(await require('./services/transaction').runInTransaction(session => require('./services/monthEndValuation').apply(req.body || {}, { session, req })))));
 router.get('/close/year', P.closing, statements.yearStatus);
 router.post('/close/year', P.closing, statements.closeYear);
 // Reopening a closed year: the owner only, as an emergency (decision 65)

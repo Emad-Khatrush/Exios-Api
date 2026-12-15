@@ -1,7 +1,7 @@
 // loyalty: customers with 1+ order (in the office filter), grouped by their points: redeemed
 // (spent some), earnedOnly (earned, never spent), none. Lifetime figures: repeat = 2+ orders;
 // lost = last order more than 90 days ago (as the churn section counts days).
-const { daysBetween, ordersOf, ratio } = require('../util');
+const { daysBetween, ordersOf, ratio, visits } = require('../util');
 
 const LOST_DAYS = 90;
 const GROUPS = [
@@ -27,7 +27,7 @@ module.exports = function loyalty(dataset, query = {}) {
     if (!orders.length) continue;
     const g = acc[groupOf(c.loyalty)];
     g.customers += 1;
-    if (orders.length >= 2) g.repeat += 1;
+    if (visits(orders) >= 2) g.repeat += 1;
     g.orders += orders.length;
     for (const o of orders) g.valueCents += o.valueCents;
     if (daysBetween(orders[orders.length - 1].at, now) > LOST_DAYS) g.lost += 1;

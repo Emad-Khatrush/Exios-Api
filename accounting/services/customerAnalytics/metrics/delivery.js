@@ -42,7 +42,7 @@ module.exports = function delivery(dataset, query = {}) {
         byMonth.get(monthKey(pkg.deliveredAt))?.push(days);
       }
     }
-    if (!first || !inPeriod(first.at, p)) continue;
+    if (!first || !inPeriod(first.at, p) || c.preSystem) continue; // a customer from before the system had earlier shipments
     const e = effect[bucketOf(first.days)];
     e.customers += 1;
     if (orders.some((o) => o.at > first.at)) e.returned += 1;

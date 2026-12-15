@@ -18,10 +18,11 @@ function monthRange(a, b) {
 const daysBetween = (a, b) => Math.floor((new Date(b).getTime() - new Date(a).getTime()) / DAY_MS);
 
 // The period asked for: from/to as Date ('YYYY-MM-DD' strings are whole Libya days, `to` included).
-// Without them: the last 12 whole months and the current one.
+// Without them: the current month and the two before it (owner 2026-12-15: 3 months read at a glance;
+// the previous period is the same length just before).
 function period({ from, to, now = new Date() } = {}) {
   const end = to ? moment.tz(String(to), TZ).endOf('day') : moment(now).tz(TZ).endOf('day');
-  const start = from ? moment.tz(String(from), TZ).startOf('day') : moment(now).tz(TZ).subtract(12, 'months').startOf('month');
+  const start = from ? moment.tz(String(from), TZ).startOf('day') : moment(now).tz(TZ).subtract(2, 'months').startOf('month');
   return { from: start.toDate(), to: end.toDate() };
 }
 const inPeriod = (date, p) => date >= p.from && date <= p.to;
@@ -37,6 +38,20 @@ const median = (values) => {
 };
 const ratio = (part, whole) => (whole > 0 ? part / whole : null);
 
+// Visits: orders within 7 days of the first order of a visit are one visit (owner 2026-12-15: several
+// packages of the same week are one purchase, not «ordering again»). Orders oldest first.
+const VISIT_DAYS = 7;
+// The first order of each visit, oldest first
+function visitStarts(orders) {
+  const starts = [];
+  for (const o of orders) {
+    const at = new Date(o.at).getTime();
+    if (!starts.length || at - starts[starts.length - 1] > VISIT_DAYS * DAY_MS) starts.push(at);
+  }
+  return starts;
+}
+const visits = (orders) => visitStarts(orders).length;
+
 // A page of rows: { total, page, limit, rows }. limit=all: every row (at most ALL_CAP), for the full export
 const ALL_CAP = 20000;
 function paginate(rows, { page = 1, limit = 50 } = {}) {
@@ -49,4 +64,4 @@ function paginate(rows, { page = 1, limit = 50 } = {}) {
 // What a list row says about a customer
 const who = (c) => ({ id: c.id, name: c.name, customerId: c.customerId, phone: c.phone, city: c.city });
 
-module.exports = { TZ, DAY_MS, monthKey, addMonths, monthsBetween, monthRange, daysBetween, period, inPeriod, ordersOf, median, ratio, paginate, who };
+module.exports = { VISIT_DAYS, visits, visitStarts, TZ, DAY_MS, monthKey, addMonths, monthsBetween, monthRange, daysBetween, period, inPeriod, ordersOf, median, ratio, paginate, who };

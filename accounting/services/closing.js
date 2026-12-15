@@ -57,6 +57,7 @@ async function monthChecklist(month, { session } = {}) {
     runChecks(),
   ]);
   const statement = await incomeStatement({ from: start, to: end });
+  const fx = await require('./monthEndValuation').monthStatus(month, { session });
 
   const items = [
     { key: 'ended', title: 'الشهر انتهى', ok: end < today(), blocking: true, detail: end < today() ? null : `ينتهي ${end}` },
@@ -66,6 +67,7 @@ async function monthChecklist(month, { session } = {}) {
     { key: 'checks', title: 'لا أخطاء في المطابقة', ok: !checks.errorCount, blocking: false, detail: checks.results.filter((r) => r.count && r.severity === 'error').map((r) => `${r.title} (${r.count})`).join(' · ') || null, link: '/accounting/exceptions' },
     { key: 'cashCounts', title: 'كل الخزائن مجرودة في هذا الشهر', ok: !uncounted.length, blocking: false, detail: uncounted.map((a) => a.name).slice(0, 10).join('، ') || null, link: '/accounting/treasury' },
     { key: 'bank', title: 'كشوف البنوك مطابقة', ok: !unmatchedBank, blocking: false, detail: unmatchedBank ? `${unmatchedBank} سطراً غير مطابق` : null, link: '/accounting/bank' },
+    { key: 'fxValuation', title: 'الخزائن بالعملة مُقيّمة بسعر آخر الشهر', ok: fx.done, blocking: false, detail: fx.done ? null : `${fx.pending} خزينة تنتظر التقييم — من لوحة «تقييم العملات آخر الشهر» أدناه` },
   ];
   return {
     month, end, lockDate: settings.lockDate, alreadyLocked: !!settings.lockDate && settings.lockDate >= end, items,

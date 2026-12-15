@@ -1,18 +1,12 @@
 // repeat: how many of the period's customers ordered again, and how many came back from before.
-const { period, monthKey, monthRange, inPeriod, ordersOf, ratio } = require('../util');
+const { period, monthKey, monthRange, inPeriod, ordersOf, ratio, visits } = require('../util');
 
 const emptyMonth = (month) => ({ month, customers: 0, newCustomers: 0, returning: 0 });
 
-// One customer's orders inside the period: how many, and in which months
+// One customer's orders inside the period: how many visits (orders of the same week are one), and in which months
 function periodOrders(orders, p) {
-  let count = 0;
-  const months = new Set();
-  for (const o of orders) {
-    if (!inPeriod(o.at, p)) continue;
-    count += 1;
-    months.add(monthKey(o.at));
-  }
-  return { count, months };
+  const inside = orders.filter((o) => inPeriod(o.at, p));
+  return { count: visits(inside), months: new Set(inside.map((o) => monthKey(o.at))) };
 }
 
 module.exports = function repeat(dataset, query = {}) {
@@ -27,14 +21,15 @@ module.exports = function repeat(dataset, query = {}) {
     if (!count) continue;
     totals.customers += 1;
     if (count >= 2) totals.repeat += 1;
-    // Orders are oldest first: the first one decides new vs returning (within the office filter)
-    if (orders[0].at < p.from) totals.returning += 1;
+    // Orders are oldest first: the first one decides new vs returning (within the office filter);
+    // a customer from before the system is never new
+    if (orders[0].at < p.from || c.preSystem) totals.returning += 1;
     else totals.newCustomers += 1;
     const firstMonth = monthKey(orders[0].at);
     for (const m of months) {
       const row = byMonth.get(m);
       row.customers += 1;
-      if (m === firstMonth) row.newCustomers += 1;
+      if (m === firstMonth && !c.preSystem) row.newCustomers += 1;
       else row.returning += 1; // had an order in an earlier month
     }
   }

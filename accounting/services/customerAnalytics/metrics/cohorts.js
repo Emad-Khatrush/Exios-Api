@@ -38,7 +38,7 @@ module.exports = function cohorts(dataset, query = {}) {
 
   for (const c of dataset.customers) {
     const orders = ordersOf(c, query.office);
-    if (!orders.length) continue;
+    if (!orders.length || c.preSystem) continue; // from before the system: their first month here is not their first
     const start = index.get(monthKey(orders[0].at));
     if (start === undefined) continue; // first order before the oldest cohort shown (or in the future)
     const row = rows[start];

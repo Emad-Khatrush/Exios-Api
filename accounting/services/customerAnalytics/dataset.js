@@ -53,8 +53,14 @@ function toOrder(o, deliveredAt = new Map()) {
     packages: packages.map((pkg) => {
       const key = `${o._id}:${pkg._id}`;
       const handed = deliveredAt.get(key) || pkg?.deliveredPackages?.deliveredInfo?.deliveredDate || null;
+      const weight = pkg?.deliveredPackages?.weight || {};
+      const unit = String(weight.measureUnit || '').toUpperCase();
+      const amount = Math.max(Number(weight.total || 0), 0);
       return {
         id: String(pkg._id),
+        // What was shipped: KG on air packages, CBM on sea packages (the unit the package is billed in)
+        kg: unit === 'KG' ? amount : 0,
+        cbm: unit === 'CBM' ? amount : 0,
         arrivedAt: pkg?.deliveredPackages?.arrivedAt ? new Date(pkg.deliveredPackages.arrivedAt) : null,
         deliveredAt: handed ? new Date(handed) : null,
       };
@@ -99,8 +105,15 @@ function build(users, orders, extras = {}) {
     if (c) c.orders.push(o);
   }
   for (const c of customers.values()) c.orders.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+  // Customers from before the system (owner 2026-12-15): the orders start when the system did, so a
+  // first order in the first month of data is usually an old customer entered at the start, not a new one
+  let first = null;
+  for (const c of customers.values()) if (c.orders.length && (!first || c.orders[0].at < first)) first = c.orders[0].at;
+  const dataStartMonth = first ? monthOf(first) : null;
+  for (const c of customers.values()) c.preSystem = !!c.orders.length && monthOf(c.orders[0].at) === dataStartMonth;
   return {
     customers: [...customers.values()],
+    dataStartMonth,
     staff: extras.staff || new Map(),
     costs: { marketing: {}, commissions: {}, gifts: {}, ...(extras.costs || {}) },
     targets: extras.targets || {},
@@ -112,7 +125,7 @@ const USER_FIELDS = { firstName: 1, lastName: 1, customerId: 1, phone: 1, city: 
 const ORDER_FIELDS = {
   user: 1, madeBy: 1, createdAt: 1, isCanceled: 1, isDeleted: 1, unsureOrder: 1, isPayment: 1, totalInvoice: 1, placedAt: 1, 'shipment.method': 1,
   'paymentList._id': 1, 'paymentList.status': 1, 'paymentList.freeShippingOffer': 1, 'paymentList.deliveredPackages.weight.total': 1,
-  'paymentList.deliveredPackages.exiosPrice': 1, 'paymentList.deliveredPackages.arrivedAt': 1, 'paymentList.deliveredPackages.deliveredInfo.deliveredDate': 1,
+  'paymentList.deliveredPackages.exiosPrice': 1, 'paymentList.deliveredPackages.weight.measureUnit': 1, 'paymentList.deliveredPackages.arrivedAt': 1, 'paymentList.deliveredPackages.deliveredInfo.deliveredDate': 1,
 };
 
 // When each package reached the customer: the first recognition of its shipping revenue

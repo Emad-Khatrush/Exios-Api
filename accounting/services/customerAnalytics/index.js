@@ -7,6 +7,7 @@ const { insightsFor } = require('./insights');
 const { TZ, period, who } = require('./util');
 
 const SECTIONS = {
+  sales: () => require('./metrics/sales'),
   repeat: () => require('./metrics/repeat'),
   cohorts: () => require('./metrics/cohorts'),
   churn: () => require('./metrics/churn'),
@@ -24,7 +25,7 @@ const SECTIONS = {
 };
 
 // The sections that also show the period just before (compare)
-const COMPARED = new Set(['repeat', 'value', 'conversion', 'mix', 'cac', 'staff', 'delivery']);
+const COMPARED = new Set(['sales', 'repeat', 'value', 'conversion', 'mix', 'cac', 'staff', 'delivery']);
 
 // Candidates to mark as company accounts: the 20 customers with most orders (lifetime)
 function companiesSuggest(dataset) {
@@ -119,7 +120,12 @@ async function run(section, query = {}, { now = new Date(), dataset } = {}) {
   const out = { ...result, targets: loaded.targets || {}, builtAt: loaded.builtAt };
   if (COMPARED.has(section) && !isOff(query.compare) && result.period?.from && result.period?.to) {
     const before = previousPeriod(result.period);
-    out.previous = { period: before, ...numbersOf(metric(data, { ...query, ...before, now })) };
+    // A period that ends before the data starts has nothing to compare with (owner 2026-12-15: it
+    // showed as a row of zeros)
+    const first = firstDate(data, section);
+    if (first && moment.tz(before.to, TZ).endOf('day').toDate() >= first) {
+      out.previous = { period: before, ...numbersOf(metric(data, { ...query, ...before, now })) };
+    }
   }
   // The analyst's reading (owner 2026-11-27): rules and benchmarks, see insights.js
   if (!isOff(query.insights)) {

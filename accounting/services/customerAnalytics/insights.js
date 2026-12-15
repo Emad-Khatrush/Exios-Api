@@ -27,6 +27,7 @@ const SOURCES = {
 const METHOD = 'قواعد ثابتة لا تخمين: تُقارن أرقامكم بمعايير منشورة (المصادر أدناه) وبالفترة السابقة وبأهدافكم، ثم تُختار التوصية من دليل العمل المعروف لكل مؤشر. المعايير العالمية للتجارة الإلكترونية؛ نشاطكم شحن وشراء، فالمقارنة الأهم هي مع أرقامكم السابقة.';
 
 const TITLES = {
+  sales: ['ملخص المبيعات', 'Sales Summary'],
   repeat: ['رجوع العملاء', 'Repeat Purchase Rate'],
   cohorts: ['الاحتفاظ', 'Cohort Retention'],
   churn: ['العملاء الخاملون', 'Churn & At-Risk'],
@@ -62,6 +63,16 @@ const month = (key) => {
   return y && m ? `${MONTHS[m - 1]} ${y}` : String(key || '');
 };
 
+// Below this many customers (or ratings) one person moves a rate a lot: the analyst describes and
+// does not judge (owner 2026-12-15: «4.5, good» from 17 ratings, «100%» from one customer)
+const MIN_SAMPLE = 30;
+const CITY = {
+  tripoli: 'طرابلس', benghazi: 'بنغازي', misrata: 'مصراتة', zawiya: 'الزاوية', bayda: 'البيضاء', tobruk: 'طبرق', ajdabiya: 'اجدابيا',
+  zliten: 'زليتن', derna: 'درنة', sabha: 'سبها', sabratha: 'صبراتة', kufra: 'الكفرة', marj: 'المرج', sirte: 'سرت', other: 'مدينة أخرى',
+};
+const cityName = (key) => (key && String(key).trim() ? CITY[String(key).trim().toLowerCase()] || String(key) : 'غير محدد');
+const OFFICE = { tripoli: 'طرابلس', benghazi: 'بنغازي' };
+
 // good / warn / bad by thresholds; `lower` when a smaller value is better
 function grade(value, good, warn, lower = false) {
   if (!isNum(value)) return 'info';
@@ -93,11 +104,50 @@ const empty = (section, sources = []) => ({
 
 // ---- sections ----
 const rules = {
+  // ملخص المبيعات (owner 2026-12-15): judged on shipping revenue, kg and CBM; purchase invoices are a
+  // large amount with a small commission, so they are reported, not used to call growth
+  sales(r) {
+    const x = r.totals || {};
+    if (!x.orders) return empty('sales');
+    const b = r.previous?.totals || null;
+    const change = (now, before) => (isNum(now) && isNum(before) && before > 0 ? now / before - 1 : null);
+    const signed = (c) => (c == null ? '' : ` (${c >= 0 ? '+' : '−'}${trim((Math.abs(c) * 100).toFixed(0))}% عن الفترة السابقة)`);
+    const status = (c) => (c == null ? 'info' : c >= 0.05 ? 'good' : c <= -0.1 ? 'bad' : 'warn');
+    const ship = change(x.shippingCents, b?.shippingCents);
+    const kg = change(x.airKg, b?.airKg);
+    const cbm = change(x.seaCbm, b?.seaCbm);
+    const fresh = change(x.newCustomers, b?.newCustomers);
+    const indicators = [
+      indicator({ key: 'shipping', label: 'إيراد الشحن', labelEn: 'Shipping Revenue', value: usd(x.shippingCents) + signed(ship), status: status(ship) }),
+      indicator({ key: 'purchase', label: 'فواتير الشراء (قيمة البضاعة)', labelEn: 'Purchase Invoices', value: usd(x.purchaseCents) + signed(change(x.purchaseCents, b?.purchaseCents)) }),
+      indicator({ key: 'airKg', label: 'الشحن الجوي', labelEn: 'Air KG', value: `${num(Math.round(x.airKg))} كغ${signed(kg)}`, status: status(kg) }),
+      indicator({ key: 'seaCbm', label: 'الشحن البحري', labelEn: 'Sea CBM', value: `${trim(Number(x.seaCbm).toFixed(1))} CBM${signed(cbm)}`, status: status(cbm) }),
+      indicator({ key: 'customers', label: 'عملاء طلبوا / جدد', labelEn: 'Active / New', value: `${num(x.customers)} / ${num(x.newCustomers)}${signed(fresh)}`, status: status(fresh) }),
+    ];
+    const summary = [`${num(x.orders)} طلب من ${num(x.customers)} عميل: إيراد شحن ${usd(x.shippingCents)}، وفواتير شراء بقيمة ${usd(x.purchaseCents)}.`];
+    const full = (r.months || []).slice(0, -1).filter((m) => m.orders);
+    if (full.length >= 2) {
+      const [m1, m2] = full.slice(-2);
+      const c = change(m2.shippingCents, m1.shippingCents);
+      if (c != null) summary.push(`آخر شهر كامل (${month(m2.month)}): إيراد الشحن ${usd(m2.shippingCents)}، ${c >= 0 ? 'أعلى' : 'أقل'} بـ ${trim((Math.abs(c) * 100).toFixed(0))}% من ${month(m1.month)}.`);
+    }
+    summary.push('فواتير الشراء مبلغ كبير لكن ربحنا منها عمولة صغيرة، فالنمو الحقيقي يُقرأ من إيراد الشحن والكيلوات والـ CBM.');
+    const actions = [];
+    if (ship != null && ship <= -0.1) actions.push({ priority: 'high', text: 'إيراد الشحن نزل عن الفترة السابقة: افتحوا «العملاء الخاملون» واتصلوا بأكبر من توقف أو تأخر عن عادته.' });
+    if (fresh != null && fresh <= -0.1) actions.push({ priority: 'medium', text: 'العملاء الجدد أقل من الفترة السابقة: راجعوا «من التسجيل إلى الطلب» وتابعوا من سجّل ولم يطلب.' });
+    if (kg != null && kg <= -0.1 && (cbm == null || cbm > 0)) actions.push({ priority: 'medium', text: 'الجوي ينزل: تأكدوا أنه انتقال إلى البحري وليس خسارة عملاء (قارنوا الكيلوات بالـ CBM).' });
+    actions.push({ priority: 'low', text: 'قارنوا كل شهر بالذي قبله من الجدول أسفل الصفحة، وافتحوا التبويب المناسب لمعرفة السبب.' });
+    const headline = ship == null
+      ? `إيراد الشحن في الفترة ${usd(x.shippingCents)} من ${num(x.customers)} عميل.`
+      : `إيراد الشحن ${usd(x.shippingCents)}، ${ship >= 0 ? 'أعلى' : 'أقل'} بـ ${trim((Math.abs(ship) * 100).toFixed(0))}% من الفترة السابقة.`;
+    return { headline, summary, indicators, actions, sources: [] };
+  },
+
   repeat(r, t) {
     if (!r.customers) return empty('repeat', [SOURCES.repeat]);
     const newShare = r.newCustomers != null ? r.newCustomers / r.customers : null;
     const indicators = [
-      indicator({ key: 'repeatRate', label: 'نسبة من طلب أكثر من مرة', labelEn: 'Repeat Rate', value: pct(r.repeatRate), status: grade(r.repeatRate, 0.4, 0.25),
+      indicator({ key: 'repeatRate', label: 'نسبة من طلب أكثر من مرة', labelEn: 'Repeat Rate', value: pct(r.repeatRate), status: r.customers < MIN_SAMPLE ? 'info' : grade(r.repeatRate, 0.4, 0.25),
         benchmark: 'متوسط التجارة الإلكترونية 25–30% خلال 12 شهراً (Shopify / Metrilo)', actual: r.repeatRate, target: t.repeatRate, format: pct }),
       indicator({ key: 'returningRate', label: 'نسبة العملاء القدامى', labelEn: 'Returning Rate', value: pct(r.returningRate), actual: r.returningRate, target: t.returningRate, format: pct }),
       indicator({ key: 'newShare', label: 'حصة العملاء الجدد', labelEn: 'New Customer Share', value: pct(newShare), status: newShare > 0.6 ? 'warn' : 'info' }),
@@ -106,7 +156,9 @@ const rules = {
     const change = changeLine(r.repeatRate, r.previous?.repeatRate, 'نسبة الرجوع');
     if (change) summary.push(change);
     if (newShare != null) summary.push(`${pct0(newShare)} من عملاء الفترة جدد (أول طلب لهم).`);
-    const headline = r.repeatRate >= 0.4
+    const headline = r.customers < MIN_SAMPLE
+      ? `عدد العملاء في هذه الفترة قليل (${num(r.customers)}) للحكم على نسبة الرجوع: وسّعوا الفترة لتصبح الأرقام أوضح.`
+      : r.repeatRate >= 0.4
       ? `عملاؤكم يرجعون أكثر بكثير من المعتاد: ${pct(r.repeatRate)} مقابل 25–30% في التجارة الإلكترونية.`
       : r.repeatRate < 0.25 ? `نسبة الرجوع ضعيفة (${pct(r.repeatRate)}): أغلب العملاء يطلبون مرة واحدة فقط.`
         : `نسبة الرجوع ${pct(r.repeatRate)}، ضمن المعدل العالمي تقريباً.`;
@@ -280,7 +332,7 @@ const rules = {
   geo(r) {
     const cities = r.cities || [];
     if (!cities.length) return empty('geo');
-    const name = (c) => c.city || 'غير محدد';
+    const name = (c) => cityName(c.city);
     const top2 = (cities[0]?.share || 0) + (cities[1]?.share || 0);
     const small = cities.filter((c) => c.customers >= 3 && c.share < 0.01);
     const indicators = [
@@ -299,8 +351,9 @@ const rules = {
     const total = rows.reduce((s, x) => s + (x.newCustomers || 0), 0);
     if (!total) return empty('staff');
     const overall = rows.reduce((s, x) => s + (x.returned || 0), 0) / total;
-    const people = rows.filter((x) => x.staffId !== 'app' && x.newCustomers >= 10).sort((a, b) => b.returnRate - a.returnRate);
-    const best = people[0];
+    const people = rows.filter((x) => x.staffId !== 'app' && x.newCustomers >= MIN_SAMPLE).sort((a, b) => b.returnRate - a.returnRate);
+    // Ranked only when two people at least have enough new customers to compare
+    const best = people.length > 1 ? people[0] : null;
     const worst = people.length > 1 ? people[people.length - 1] : null;
     const app = rows.find((x) => x.staffId === 'app');
     const indicators = [indicator({ key: 'overall', label: 'نسبة رجوع العملاء الجدد', labelEn: 'New Customer Return Rate', value: pct(overall) })];
@@ -325,7 +378,7 @@ const rules = {
     const last = months[months.length - 1];
     let trend = 'info';
     if (first && last && first !== last) trend = last.medianDays > first.medianDays * 1.3 ? 'bad' : last.medianDays < first.medianDays * 0.8 ? 'good' : 'info';
-    const effect = (r.effect || []).filter((e) => e.customers >= 5 && isNum(e.returnRate));
+    const effect = (r.effect || []).filter((e) => e.customers >= MIN_SAMPLE && isNum(e.returnRate));
     const fast = effect[0];
     const slow = effect.length > 1 ? effect[effect.length - 1] : null;
     const gap = fast && slow ? fast.returnRate - slow.returnRate : null;
@@ -360,7 +413,7 @@ const rules = {
     const lost = (r.byStatus || []).find((x) => x.status === 'lost');
     const active = (r.byStatus || []).find((x) => x.status === 'active');
     const indicators = [
-      indicator({ key: 'avgRating', label: 'متوسط التقييم', labelEn: 'CSAT (avg / 5)', value: `${trim(Number(r.avgRating).toFixed(1))} / 5`, status: grade(r.avgRating, 4.3, 3.8),
+      indicator({ key: 'avgRating', label: 'متوسط التقييم', labelEn: 'CSAT (avg / 5)', value: `${trim(Number(r.avgRating).toFixed(1))} / 5`, status: r.rated < MIN_SAMPLE ? 'info' : grade(r.avgRating, 4.3, 3.8),
         benchmark: 'المستوى الجيد عادة 75–85% راضين (4 أو 5 من 5)، أي متوسط قرابة 4 فأكثر (Survicate)', actual: r.avgRating, target: t.avgRating, format: (v) => `${v} / 5` }),
       indicator({ key: 'coverage', label: 'من العملاء قيّموا', labelEn: 'Response Rate', value: `${num(r.rated)} (${pct(coverage)})`, status: coverage >= 0.3 ? 'good' : 'warn' }),
     ];
@@ -369,6 +422,9 @@ const rules = {
     if (coverage < 0.3) actions.push({ priority: 'high', text: `قيّم ${pct0(coverage)} فقط من العملاء: اطلبوا التقييم بعد كل تسليم، فالحكم على عدد قليل غير دقيق.` });
     if (r.low?.total) actions.push({ priority: 'high', text: `اتصلوا بأصحاب التقييم 3 أو أقل (${num(r.low.total)}) واسألوهم ماذا حدث، خاصة من لم يتوقف بعد.` });
     actions.push({ priority: 'low', text: 'لا تعتمدوا على التقييم وحده: الراضي قد يتوقف أيضاً، فراقبوا «العملاء الخاملون» معه.' });
+    if (r.rated < MIN_SAMPLE) {
+      return { headline: `عدد التقييمات قليل (${num(r.rated)} عميل) للحكم على رضا العملاء: المتوسط ${trim(Number(r.avgRating).toFixed(1))} من 5 لكنه يتغير كثيراً مع كل تقييم جديد.`, summary: [], indicators, actions, sources: [SOURCES.csat] };
+    }
     return { headline: `متوسط التقييم ${trim(Number(r.avgRating).toFixed(1))} من 5${r.avgRating >= 4.3 ? '، مستوى جيد' : ''}، لكن من ${num(r.rated)} عميل فقط.`, summary: [], indicators, actions, sources: [SOURCES.csat] };
   },
 
@@ -380,6 +436,14 @@ const rules = {
     if (!red?.customers) {
       return { headline: 'لم يستعمل أحد نقاطه بعد: البرنامج جديد، والمقارنة تصبح مفيدة بعد أول استعمالات.', summary: [],
         indicators: [indicator({ key: 'earned', label: 'كسبوا نقاطاً', labelEn: 'Members Earning', value: `${num(g.earnedOnly?.customers)} عميل` })],
+        actions: [{ priority: 'medium', text: 'ذكّروا العملاء برصيدهم عند كل فاتورة واعرضوا الدفع بالنقاط: الاستعمال الأول هو ما يربط العميل بالبرنامج.' }], sources: [SOURCES.loyalty] };
+    }
+    if (red.customers < MIN_SAMPLE) {
+      return { headline: `عدد من استعمل نقاطه قليل (${num(red.customers)}) لمعرفة أثر النقاط: انتظروا حتى يصل إلى ${MIN_SAMPLE} عميلاً على الأقل.`, summary: [],
+        indicators: [
+          indicator({ key: 'redeemed', label: 'استعملوا نقاطاً', labelEn: 'Redeemers', value: `${num(red.customers)} عميل` }),
+          indicator({ key: 'earned', label: 'كسبوا ولم يستعملوا', labelEn: 'Members Earning', value: `${num(g.earnedOnly?.customers)} عميل` }),
+        ],
         actions: [{ priority: 'medium', text: 'ذكّروا العملاء برصيدهم عند كل فاتورة واعرضوا الدفع بالنقاط: الاستعمال الأول هو ما يربط العميل بالبرنامج.' }], sources: [SOURCES.loyalty] };
     }
     const lift = none?.avgValueCents ? red.avgValueCents / none.avgValueCents - 1 : null;
@@ -400,6 +464,18 @@ const rules = {
   cac(r, t) {
     const x = r.totals || {};
     if (!x.newCustomers) return empty('cac', [SOURCES.ltvCac]);
+    if (x.noMarketing) {
+      return {
+        headline: 'لا توجد مصاريف تسويق مسجّلة في هذه الفترة، فلا يمكن حساب تكلفة جلب العميل.',
+        summary: [`جاءكم ${num(x.newCustomers)} عميل جديد بدون مصروف تسويق مسجّل: غالباً بالتوصية والسمعة، أو أن المصروف لم يُسجَّل.`],
+        indicators: [indicator({ key: 'value90', label: 'ما يطلبه العميل الجديد في أول 90 يوماً', labelEn: 'Avg 90-day Value', value: usd(x.avgValue90Cents) })],
+        actions: [
+          { priority: 'high', text: 'سجّلوا كل مصروف إعلان على حساب «تسويق وإعلانات» (531000) واكتبوا القناة في البيان، ليظهر هنا كم يكلّف العميل الجديد.' },
+          { priority: 'low', text: 'اسألوا كل عميل جديد «كيف عرفتنا؟» عند التسجيل لربط العملاء بالقنوات.' },
+        ],
+        sources: [SOURCES.ltvCac],
+      };
+    }
     const ratio = x.valueToCac;
     const zeroMonths = (r.months || []).filter((m) => !(m.marketingCents > 0) && m.newCustomers > 0).length;
     const indicators = [

@@ -32,6 +32,8 @@ async function initAccounting() {
   startDailyReconciliation();
   // The whole database, once a day, to the private backup bucket (only when BACKUP_BUCKET is set)
   require('./services/backup').startDailyBackup();
+  // Customer follow-up calls: the day's tasks, made at 08:00 Libya time (owner 2026-12-15)
+  require('./services/followups').startDailyFollowups();
 }
 
 // Spec 10: the reconciliation runs once a day (checked every hour, so a server that was down at

@@ -1,7 +1,7 @@
 // churn: customers who stopped ordering.
 // lost = last order more than `days` ago; atRisk = not lost but silent longer than
-// max(2 x their usual gap between orders, 30 days). Both need at least `minOrders` orders.
-const { DAY_MS, daysBetween, ordersOf, paginate, who } = require('../util');
+// max(2 x their usual gap between visits, 30 days). Both need at least `minOrders` visits.
+const { DAY_MS, daysBetween, ordersOf, paginate, visitStarts, who } = require('../util');
 
 const MIN_RISK_DAYS = 30;
 
@@ -13,11 +13,14 @@ function positiveInt(value, fallback) {
 // The customer's order history as one row, or null when too few orders
 function profile(c, office, minOrders, now) {
   const orders = ordersOf(c, office);
-  if (!orders.length || orders.length < minOrders) return null;
+  // Counted in visits (orders within 7 days are one visit, owner 2026-12-15): several packages the same
+  // week are one purchase, not a habit of ordering «every 0 days»
+  const starts = visitStarts(orders);
+  if (!orders.length || starts.length < minOrders) return null;
   const first = orders[0];
   const last = orders[orders.length - 1];
-  // Average days between consecutive orders; none with a single order
-  const gap = orders.length > 1 ? (last.at - first.at) / DAY_MS / (orders.length - 1) : null;
+  // Average days between consecutive visits; none with a single visit
+  const gap = starts.length > 1 ? (starts[starts.length - 1] - starts[0]) / DAY_MS / (starts.length - 1) : null;
   return {
     ...who(c),
     orders: orders.length,

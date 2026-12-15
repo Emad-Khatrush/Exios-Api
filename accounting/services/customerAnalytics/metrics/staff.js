@@ -3,7 +3,7 @@
 // else the 'app' bucket (opened by the customer, or unknown). Only customers whose first order
 // is in the period. returned = 2+ orders ever; value90 = their orders in the 90 days from the
 // first; lost = last order more than 90 days ago (as the churn section counts days).
-const { DAY_MS, period, inPeriod, daysBetween, ordersOf, ratio } = require('../util');
+const { DAY_MS, period, inPeriod, daysBetween, ordersOf, ratio, visits } = require('../util');
 
 const APP = 'app';
 const APP_NAME = 'التطبيق / غير معروف';
@@ -20,7 +20,7 @@ module.exports = function staff(dataset, query = {}) {
 
   for (const c of dataset.customers) {
     const orders = ordersOf(c, query.office);
-    if (!orders.length) continue;
+    if (!orders.length || c.preSystem) continue; // from before the system: nobody brought them in the period
     const first = orders[0];
     if (!inPeriod(first.at, p)) continue;
     const key = first.madeBy && names.has(first.madeBy) ? first.madeBy : APP;
@@ -30,7 +30,7 @@ module.exports = function staff(dataset, query = {}) {
       groups.set(key, g);
     }
     g.newCustomers += 1;
-    if (orders.length >= 2) g.returned += 1;
+    if (visits(orders) >= 2) g.returned += 1;
     const end = first.at.getTime() + WINDOW_DAYS * DAY_MS;
     for (const o of orders) {
       if (o.at.getTime() >= end) break; // oldest first

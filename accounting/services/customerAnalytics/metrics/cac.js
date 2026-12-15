@@ -31,7 +31,7 @@ module.exports = function cac(dataset, query = {}) {
     }
     const own = ordersOf(c, office);
     const first = own[0];
-    if (!first || !inPeriod(first.at, p)) continue;
+    if (!first || !inPeriod(first.at, p) || c.preSystem) continue;
     const m = months.get(monthKey(first.at));
     m.newCustomers += 1;
     const end = first.at.getTime() + 90 * DAY_MS;
@@ -48,6 +48,10 @@ module.exports = function cac(dataset, query = {}) {
   const commissionsCents = total('commissionsCents');
   const newCustomers = total('newCustomers');
   const value90Cents = total('value90Cents');
+  // Without recorded marketing there is no cost per customer to give (owner 2026-12-15: a few gift
+  // points over many customers read as «$0.54 a customer» and «2,389×», which meant nothing)
+  const noMarketing = !(marketingCents > 0);
+  const perCustomer = (cents, n) => (noMarketing ? null : round(ratio(cents, n)));
 
   return {
     period: p,
@@ -56,16 +60,17 @@ module.exports = function cac(dataset, query = {}) {
       giftsCents,
       commissionsCents,
       newCustomers,
-      cacCents: round(ratio(marketingCents + giftsCents, newCustomers)),
-      cacWithCommissionsCents: round(ratio(marketingCents + giftsCents + commissionsCents, newCustomers)),
+      cacCents: perCustomer(marketingCents + giftsCents, newCustomers),
+      cacWithCommissionsCents: perCustomer(marketingCents + giftsCents + commissionsCents, newCustomers),
       value90Cents,
       avgValue90Cents: round(ratio(value90Cents, newCustomers)),
       // avgValue90 / cac = value90 / acquisition costs (null without new customers or costs)
-      valueToCac: newCustomers ? ratio(value90Cents, marketingCents + giftsCents) : null,
+      valueToCac: newCustomers && !noMarketing ? ratio(value90Cents, marketingCents + giftsCents) : null,
+      noMarketing,
     },
     months: rows.map(({ value90Cents: v, ...m }) => ({
       ...m,
-      cacCents: round(ratio(m.marketingCents + m.giftsCents, m.newCustomers)),
+      cacCents: m.marketingCents > 0 ? round(ratio(m.marketingCents + m.giftsCents, m.newCustomers)) : null,
       avgValue90Cents: round(ratio(v, m.newCustomers)),
     })),
     note: NOTE,

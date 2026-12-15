@@ -55,6 +55,10 @@ const PERMISSION_GROUPS = [
       { key: 'analytics', label: 'إحصاءات الزيارات', hint: 'زيارات الموقع والتطبيق' },
       // Not in any staff type below: off for every staff member until the owner ticks it (owner, 2026-11-27)
       { key: 'customer_analytics', label: 'تحليل العملاء والمبيعات', hint: 'رجوع العملاء، الاحتفاظ، الخاملون، التحويل من التسجيل، قيمة العميل، الشرائح، مزيج الخدمات، المدن' },
+      // Customer follow-up calls (owner 2026-12-15): off for every staff member until ticked, like the analyses.
+      // followups: the person gets calls and sees only their own; followups_manage: every task and the results
+      { key: 'followups', label: 'متابعة العملاء (الاتصال)', hint: 'تصله مهام الاتصال بالعملاء، ويسجّل نتيجة كل اتصال، ويرى مهامه ونتائجه فقط' },
+      { key: 'followups_manage', label: 'إدارة متابعة العملاء', hint: 'كل المهام ونتائج الموظفين، نقل المهام، الحملات، وإعدادات القواعد' },
       // The Loyalty page and the customer's Points tab are separate, and so are the two operations on
       // a customer's points (owner, 2026-11-18)
       { key: 'loyalty', label: 'صفحة Loyalty', hint: 'صفحة الولاء: العملاء ونقاطهم، المستويات وتقاريرها، واستثناء طلبية من النقاط' },

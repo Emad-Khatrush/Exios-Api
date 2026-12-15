@@ -822,6 +822,8 @@ app.use('/api', wallet);
 app.use('/api', marketing);
 app.use('/api', popupAds);
 app.use('/api', analytics);
+// Customer follow-up calls (owner 2026-12-15)
+app.use('/api', require('./routes/followups'));
 app.use('/api', campaigns);
 app.use('/api', companyNotes);
 app.use('/api', goals);

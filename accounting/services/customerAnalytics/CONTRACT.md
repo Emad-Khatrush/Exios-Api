@@ -209,3 +209,35 @@ insights: {
   sources: [{ label, url }],
   method: string }                // one line: how the analyst decided (rules + benchmarks, not a guess)
 ```
+
+## Fourth round (owner 2026-12-15): sales summary and clearer definitions
+
+- **`GET analytics/customers/sales`** (from, to, office; compared): `{ period, totals, months[], offices[] }`.
+  Each has `orders, customers, newCustomers, shippingCents, purchaseCents, valueCents, airKg, seaCbm,
+  avgShippingPerCustomerCents`; `totals` also has `visits`. Shipping revenue (weight × price) is kept apart from
+  the purchase invoices (goods bought for the customer). Air is the packages billed in KG, sea those billed in CBM.
+- **Visits** (`util.visits`): orders within 7 days of the first order of a visit are one visit. «Ordered again»
+  (repeat, staff `returned`, loyalty `repeatRate`) means 2+ visits, not 2+ orders.
+- **Customers from before the system** (`customer.preSystem`, `dataset.dataStartMonth`): a first order in the
+  first month of data. Never «new»: counted as returning in repeat, left out of cohorts, staff, cac, geo
+  `newCustomers` and the delivery effect.
+- **Default period**: the current month and the two before it (was 12 months). `previous` is left out when
+  the previous period ends before the data starts.
+- **cac**: without marketing recorded in the period, `cacCents`, `cacWithCommissionsCents` and `valueToCac`
+  are null and `totals.noMarketing` is true.
+- **Analyst**: no verdict under 30 (customers, ratings, redeemers, staff new customers, delivery groups); staff
+  are ranked only when two people reach 30; cities and offices named in Arabic.
+
+## Churn habit in visits (2026-12-15)
+
+`churn`: `minOrders` and the habit (`avgGapDays`) are counted in visits (orders within 7 days of a
+visit's first order are one visit). Several packages the same week no longer read as «every 0 days»
+and no longer make a one-visit customer «at risk». `orders` in the rows is still the number of orders.
+
+## Customer follow-up calls (2026-12-15)
+
+Separate module: `accounting/services/followups`, routes `/api/followups/*` (permissions `followups`,
+`followups_manage`, off for every staff type). Daily run at 08:00 Libya time (lock `followuplocks`),
+tasks in `followuptasks` (unique `key`), campaigns `followupcampaigns`, «do not call» `followupblocks`,
+runs `followupruns`, settings `followupsettings` `{ _id: 'main' }`. The at-risk rule uses the same
+visit-based habit as `churn`.

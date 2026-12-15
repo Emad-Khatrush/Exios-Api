@@ -40,7 +40,7 @@ module.exports = function geo(dataset, query = {}) {
     r.orders += n;
     r.valueCents += cents;
     // New: the customer's first order ever is in the period
-    if (inPeriod(c.orders[0].at, p)) r.newCustomers += 1;
+    if (inPeriod(c.orders[0].at, p) && !c.preSystem) r.newCustomers += 1;
   }
 
   const withShare = (r) => ({ ...r, share: ratio(r.valueCents, total) });
