@@ -50,6 +50,19 @@ const userSchema = new Schema({
     type: Boolean,
     default: false,
   },
+  // Every deactivation / reactivation of the account by an admin, oldest first (owner, 2026-12-16).
+  // Internal: never sent with the customer's own account, read through GET customer/:id/status.
+  statusHistory: {
+    type: [{
+      _id: false,
+      action: { type: String, enum: ['deactivate', 'reactivate'], required: true },
+      reason: { type: String, trim: true },
+      at: { type: Date, default: Date.now },
+      by: { type: Schema.Types.ObjectId, ref: 'User' },
+      byName: String,
+    }],
+    select: false,
+  },
   // When the password last changed: a session token issued before it no longer works (check-auth.protect)
   passwordChangedAt: { type: Date, select: false },
   // Wrong passwords in a row (counted from the first one in the current window), and until when

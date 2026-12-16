@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const User = require('../models/user');
 const Orders = require('../models/order');
 
@@ -396,6 +397,71 @@ module.exports.updateCustomerInfo = async (req, res, next) => {
   }
 }
 
+const MIN_DEACTIVATION_REASON = 10;
+const MAX_STATUS_REASON = 2000;
+const statusOf = (user) => ({ _id: user._id, isCanceled: !!user.isCanceled, statusHistory: user.statusHistory || [] });
+
+module.exports.getCustomerStatus = async (req, res, next) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return next(new ErrorHandler(404, errorMessages.USER_NOT_FOUND));
+  try {
+    const user = await User.findById(req.params.id).select('isCanceled +statusHistory').lean();
+    if (!user) return next(new ErrorHandler(404, errorMessages.USER_NOT_FOUND));
+    res.status(200).json(statusOf(user));
+  } catch (error) {
+    console.log(error);
+    return next(new ErrorHandler(500, errorMessages.SERVER_ERROR));
+  }
+}
+
+// Deactivate (a detailed reason is required) or reactivate (a note is optional) a customer's account.
+// While deactivated the customer cannot sign in, and any open session is refused (check-auth.protect).
+// Nothing else changes: orders, wallet, debts and entries stay as they are.
+module.exports.setCustomerStatus = async (req, res, next) => {
+  const action = req.body?.action;
+  const reason = String(req.body?.reason || '').trim();
+  if (!['deactivate', 'reactivate'].includes(action)) return next(new ErrorHandler(400, 'Unknown action'));
+  if (action === 'deactivate' && reason.length < MIN_DEACTIVATION_REASON) {
+    return next(new ErrorHandler(400, `Write the reason in detail (at least ${MIN_DEACTIVATION_REASON} characters)`));
+  }
+  if (reason.length > MAX_STATUS_REASON) return next(new ErrorHandler(400, `The reason is too long (at most ${MAX_STATUS_REASON} characters)`));
+  if (!mongoose.isValidObjectId(req.params.id)) return next(new ErrorHandler(404, errorMessages.USER_NOT_FOUND));
+
+  try {
+    const user = await User.findById(req.params.id).select('roles isCanceled').lean();
+    if (!user) return next(new ErrorHandler(404, errorMessages.USER_NOT_FOUND));
+    const roles = user.roles || {};
+    if (roles.isAdmin || roles.isEmployee || roles.isAccountant) {
+      return next(new ErrorHandler(400, 'Only customer accounts can be deactivated here'));
+    }
+    const deactivate = action === 'deactivate';
+    const alreadyThere = () => next(new ErrorHandler(400, deactivate ? 'This account is already deactivated' : 'This account is already active'));
+    if (!!user.isCanceled === deactivate) return alreadyThere();
+
+    // One write that also checks the current state: two clicks at once change it (and log it) once
+    const updated = await User.findOneAndUpdate(
+      { _id: user._id, isCanceled: deactivate ? { $ne: true } : true },
+      {
+        $set: { isCanceled: deactivate },
+        $push: {
+          statusHistory: {
+            action,
+            reason: reason || undefined,
+            at: new Date(),
+            by: req.user._id,
+            byName: `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim(),
+          },
+        },
+      },
+      { new: true, projection: { isCanceled: 1, statusHistory: 1 } },
+    ).lean();
+    if (!updated) return alreadyThere();
+    res.status(200).json(statusOf(updated));
+  } catch (error) {
+    console.log(error);
+    return next(new ErrorHandler(500, errorMessages.SERVER_ERROR));
+  }
+}
+
 const MAX_SPECIAL_PRICE_CATEGORIES = 20;
 const MAX_CATEGORY_NAME_LENGTH = 40;
 
@@ -493,10 +559,12 @@ module.exports.getEmployees = async (req, res, next) => {
 const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // Never send login secrets to the browser.
-const CLIENT_PROJECTION = { password: 0 };
+// statusHistory: internal reasons, read only through GET customer/:id/status
+const CLIENT_PROJECTION = { password: 0, statusHistory: 0 };
 
 // Query: limit (max 1000), skip, searchValue (name, customer ID or phone),
-// from/to (YYYY-MM-DD, sign-up date, Libya time). Newest clients first.
+// from/to (YYYY-MM-DD, sign-up date, Libya time), status: active (default) | deactivated | all
+// (the Clients page shows deactivated accounts; other pickers keep only active ones). Newest first.
 module.exports.getClients = async (req, res, next) => {
   try {
     const { searchValue, from, to } = req.query;
@@ -505,7 +573,12 @@ module.exports.getClients = async (req, res, next) => {
 
     const baseMatch = { isCanceled: { $ne: true }, 'roles.isClient': true };
 
-    const match = { ...baseMatch };
+    // Counts stay on active customers; deactivated ones are counted on their own
+    const status = ['deactivated', 'all'].includes(req.query.status) ? req.query.status : 'active';
+    const clientsOnly = { 'roles.isClient': true };
+    const match = status === 'all' ? { ...clientsOnly }
+      : status === 'deactivated' ? { ...clientsOnly, isCanceled: true }
+      : { ...baseMatch };
     const fromDate = from && moment.tz(from, 'YYYY-MM-DD', true, 'Africa/Tripoli');
     const toDate = to && moment.tz(to, 'YYYY-MM-DD', true, 'Africa/Tripoli');
     if ((fromDate && fromDate.isValid()) || (toDate && toDate.isValid())) {
@@ -548,7 +621,7 @@ module.exports.getClients = async (req, res, next) => {
     const startOfWeek = moment.tz('Africa/Tripoli').startOf('week').toDate();
     const startOfMonth = moment.tz('Africa/Tripoli').startOf('month').toDate();
 
-    const [clients, totalRows, userCounts, newThisWeek, newThisMonth] = await Promise.all([
+    const [clients, totalRows, userCounts, newThisWeek, newThisMonth, deactivated] = await Promise.all([
       User.aggregate([
         ...pipeline,
         { $sort: { createdAt: -1 } },
@@ -560,6 +633,7 @@ module.exports.getClients = async (req, res, next) => {
       User.countDocuments(baseMatch),
       User.countDocuments({ ...baseMatch, createdAt: { $gte: startOfWeek } }),
       User.countDocuments({ ...baseMatch, createdAt: { $gte: startOfMonth } }),
+      User.countDocuments({ ...clientsOnly, isCanceled: true }),
     ]);
 
     res.status(200).json({
@@ -567,7 +641,7 @@ module.exports.getClients = async (req, res, next) => {
       meta: {
         // `total` is how many match the current search/dates; `counts` are for the whole client base.
         total: totalRows[0]?.total || 0,
-        counts: { userCounts, newThisWeek, newThisMonth },
+        counts: { userCounts, newThisWeek, newThisMonth, deactivated },
         limit,
         skip
       }

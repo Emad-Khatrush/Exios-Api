@@ -633,8 +633,8 @@ module.exports.getOrdersBySearch = async (req, res, next) => {
       }
     },
     { $unwind: "$user" },
-    // Never send login secrets to the browser
-    { $project: { "user.password": 0 } }
+    // Never send login secrets (nor the internal deactivation history) to the browser
+    { $project: { "user.password": 0, "user.statusHistory": 0 } }
   );
 
   // Always keep $sort at the end

@@ -3,7 +3,7 @@ const multer = require('multer');
 
 const users = require('../controllers/users');
 const { protect, isEmployee, isAdmin, isClient, allowAdminsAndEmployee, allowAdminsAndAccountants } = require('../middleware/check-auth');
-const { allow, anyStaff } = require('../middleware/permissions');
+const { allow, anyStaff, hasFullAccess, PERMISSION_DENIED } = require('../middleware/permissions');
 
 const ErrorHandler = require('../utils/errorHandler');
 const { errorMessages } = require('../constants/errorTypes');
@@ -107,6 +107,23 @@ router.route('/customerId/:id/update')
 // Only admins can edit a customer's name, username, phone and city
 router.route('/customer/:id/info')
       .put(protect, allow(['clients'], isAdmin), users.updateCustomerInfo);
+
+// Admins and owners only. 'permission-denied' (403), not 'authorize-invalid', which the admin app
+// reads as an expired session and signs out
+const fullAccessOnly = async (req, res, next) => {
+  try {
+    if (await hasFullAccess(req.user)) return next();
+    return next(new ErrorHandler(403, PERMISSION_DENIED));
+  } catch (error) {
+    return next(error);
+  }
+};
+
+// Deactivate / reactivate a customer's account: admins only (owner, 2026-12-16); staff who open
+// customers can see the status and its history
+router.route('/customer/:id/status')
+      .get(protect, allow(['clients'], allowAdminsAndEmployee), users.getCustomerStatus)
+      .put(protect, fullAccessOnly, users.setCustomerStatus);
 
 // Only admins set special prices; employees see them when creating shipment invoices
 router.route('/customer/:id/specialPrices')
