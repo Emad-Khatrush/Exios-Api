@@ -20,6 +20,8 @@ const PERMISSION_GROUPS = [
       { key: 'delivery_on_credit', label: 'التسليم مع دين متبقٍ (دفع جزئي)', hint: 'تسليم الطرود بخصم جزء من المحفظة وتسجيل الباقي دينًا على العميل' },
       // Not in any staff type below: off until the owner ticks it for someone (owner, 2026-11-28)
       { key: 'package_fees', label: 'متابعة رسوم الطرود', hint: 'تبويب «رسوم الطرود» في X-Tracking: رسوم النقل الداخلي والتخليص الجمركي، المدفوع منها وغير المدفوع' },
+      // Not in any staff type below: off until the owner ticks it for someone (owner, 2026-12-17)
+      { key: 'package_compensation', label: 'تعويض الطرود والبضاعة المتروكة', hint: 'في صفحة الطلبية: تعويض طرد مفقود أو تالف في محفظة العميل والتراجع عنه، وإعلان البضاعة المتروكة وبيعها' },
     ],
   },
   {

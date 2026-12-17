@@ -13,14 +13,14 @@ const { runInTransaction } = require('./transaction');
 const { postEntry } = require('./ledger');
 const { logAudit } = require('./audit');
 const { isDay, today, addDays } = require('./dates');
-const { isOwner } = require('./access');
+const { mayManagePackages } = require('./packageManagers');
 
 const fail = (message, status = 400) => new ErrorHandler(status, message);
 const oid = (value) => new mongoose.Types.ObjectId(String(value));
 
 async function assertManager(user) {
-  if (user?.roles?.isAdmin || await isOwner(user)) return;
-  throw fail('إعلان البضائع المتروكة وبيعها للمدير أو المالك فقط', 403);
+  if (await mayManagePackages(user)) return;
+  throw fail('إعلان البضائع المتروكة وبيعها يحتاج صلاحية «تعويض الطرود والبضاعة المتروكة»؛ اطلبها من المدير', 403);
 }
 
 async function findPackage(orderId, packageId, session) {
@@ -133,7 +133,7 @@ async function orderPackages(orderId, user) {
       compensation: pkg.deliveredPackages?.compensation?.type ? pkg.deliveredPackages.compensation : null,
     });
   }
-  return { abandonAfterDays: days, canManage: !!(user?.roles?.isAdmin || await isOwner(user)), results };
+  return { abandonAfterDays: days, canManage: await mayManagePackages(user), results };
 }
 
 // Every package not collected for too long, and every one declared abandoned (exceptions, report)

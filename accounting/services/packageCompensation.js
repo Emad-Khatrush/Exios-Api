@@ -20,7 +20,7 @@ const { JournalEntry } = require('../models');
 const { getConfig } = require('./config');
 const { runInTransaction } = require('./transaction');
 const { logAudit } = require('./audit');
-const { isOwner } = require('./access');
+const { mayManagePackages } = require('./packageManagers');
 const { assertOpenPeriod } = require('./periodGuard');
 const { emitAccountingEvent } = require('./events');
 const { resolveAccount } = require('./posting/common');
@@ -32,8 +32,8 @@ const round2 = (n) => Math.round(Number(n) * 100) / 100;
 const TYPE_LABEL = { lost: 'مفقود', damaged: 'تالف جزئياً' };
 
 async function assertManager(user) {
-  if (user?.roles?.isAdmin || await isOwner(user)) return;
-  throw fail('تعويض الطرود للمدير أو المالك فقط', 403);
+  if (await mayManagePackages(user)) return;
+  throw fail('تعويض الطرود يحتاج صلاحية «تعويض الطرود والبضاعة المتروكة»؛ اطلبها من المدير', 403);
 }
 
 async function findPackage(orderId, packageId, session) {
@@ -83,7 +83,7 @@ async function quote(orderId, packageId, user) {
     ...(await shippingState(order, pkg)),
     rate,
     compensation: pkg.deliveredPackages?.compensation?.type ? pkg.deliveredPackages.compensation : null,
-    canManage: !!(user?.roles?.isAdmin || await isOwner(user)),
+    canManage: await mayManagePackages(user),
   };
 }
 
