@@ -12,6 +12,7 @@ const { REASONS, AUTO_REASONS, OUTCOMES, COMPLAINTS, DEFAULT_SETTINGS } = requir
 const { candidates, contactOf, officeOf } = require('./rules');
 const { plan, pickAssignee } = require('./plan');
 const { factsFor } = require('./guide');
+const { profileOf } = require('./profile');
 const { effect, holdoutRate, callMetrics, employeeStats, employeeStatus, summaryText, returnedAfter, MIN_SAMPLE } = require('./results');
 const { FollowupTask, FollowupCampaign, FollowupBlock, FollowupRun } = require('./models');
 
@@ -205,7 +206,8 @@ async function runDaily({ now = new Date(), dryRun = false, by = null } = {}) {
 const outcomeLabel = new Map(OUTCOMES.map((o) => [o.key, o.label]));
 
 // What the card shows besides the task: the customer's orders, city and earlier calls
-async function enrich(tasks, dataset) {
+// withProfile: the customer's profile (profile.js), for the cards still to call
+async function enrich(tasks, dataset, { withProfile = false, now = new Date() } = {}) {
   const byId = new Map(dataset.customers.map((c) => [c.id, c]));
   const customers = [...new Set(tasks.map((t) => String(t.customer)))];
   const earlier = await FollowupTask.find({ customer: { $in: customers }, 'calls.0': { $exists: true } }, { customer: 1, calls: 1, reason: 1 }).lean();
@@ -222,6 +224,7 @@ async function enrich(tasks, dataset) {
       ...t,
       reasonLabel: REASONS[t.reason] || t.reason,
       customerInfo: c ? { orders: c.orders.length, lastOrderAt: last?.at || null, city: c.city || null } : null,
+      ...(withProfile && { profile: c ? profileOf(c, { now }) : null }),
       history,
       calls: (t.calls || []).map((call) => ({ ...call, outcomeLabel: outcomeLabel.get(call.outcome) || call.outcome })),
     };
@@ -251,7 +254,7 @@ async function mine(user, { now = new Date() } = {}) {
   const open = await FollowupTask.find({ assignee: user._id, status: 'open' }).sort({ dueAt: 1 }).lean();
   const bucket = (t) => (t.dueAt && new Date(t.dueAt) < now ? 'overdue' : t.startAt && new Date(t.startAt) > now ? 'later' : 'now');
   const order = { overdue: 0, now: 1, later: 2 };
-  const openRows = (await enrich(open, dataset)).map((t) => ({ ...t, bucket: bucket(t) })).sort((a, b) => order[a.bucket] - order[b.bucket] || new Date(a.dueAt) - new Date(b.dueAt));
+  const openRows = (await enrich(open, dataset, { withProfile: true, now })).map((t) => ({ ...t, bucket: bucket(t) })).sort((a, b) => order[a.bucket] - order[b.bucket] || new Date(a.dueAt) - new Date(b.dueAt));
 
   const done = await FollowupTask.find({ assignee: user._id, status: 'done', doneAt: { $gte: new Date(now.getTime() - 60 * DAY_MS) } }).sort({ doneAt: -1 }).limit(100).lean();
   const history = (await enrich(done, dataset)).map((t) => {

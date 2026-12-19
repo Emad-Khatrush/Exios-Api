@@ -32,6 +32,8 @@ exports.protect = async (req, res, next) => {
     }
 
     req.user = user;
+    // Staff activity (HR, owner 2026-12-19): the minute is marked in the background, at most once a minute
+    require('../hr/logs').markActive(user);
     next();
   } catch (error) {
     console.log(error);

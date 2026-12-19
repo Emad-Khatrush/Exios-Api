@@ -63,6 +63,11 @@ function toOrder(o, deliveredAt = new Map()) {
         cbm: unit === 'CBM' ? amount : 0,
         arrivedAt: pkg?.deliveredPackages?.arrivedAt ? new Date(pkg.deliveredPackages.arrivedAt) : null,
         deliveredAt: handed ? new Date(handed) : null,
+        // Where the package is (owner 2026-12-19, the call card): received by the customer, waiting in
+        // Libya, at our warehouse abroad, or not reached the warehouse yet
+        stage: handed || pkg?.status?.received ? 'received'
+          : pkg?.status?.arrivedLibya ? 'libya'
+            : pkg?.status?.arrived || pkg?.deliveredPackages?.arrivedAt ? 'abroad' : 'waiting',
       };
     }),
   };

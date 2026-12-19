@@ -34,6 +34,10 @@ async function initAccounting() {
   require('./services/backup').startDailyBackup();
   // Customer follow-up calls: the day's tasks, made at 08:00 Libya time (owner 2026-12-15)
   require('./services/followups').startDailyFollowups();
+  // Shipping price changes: one notification to customers an hour after the first change (owner 2026-12-19)
+  require('../utils/priceNotices').startPriceNotices();
+  // HR: the deductions to suggest for the day that ended (owner 2026-12-19)
+  require('../hr/nightly').startNightly();
 }
 
 // Spec 10: the reconciliation runs once a day (checked every hour, so a server that was down at

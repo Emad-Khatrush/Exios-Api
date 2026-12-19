@@ -77,6 +77,10 @@ const PERMISSION_GROUPS = [
       { key: 'tasks', label: 'المهام', hint: 'مهامي، وإنشاء مهام للموظفين' },
       { key: 'reports', label: 'التقارير', hint: 'التقرير الشهري وتقرير أودو' },
       { key: 'activities', label: 'سجل النشاطات', hint: 'من فعل ماذا في النظام' },
+      // HR (owner 2026-12-19): off for every staff member until ticked. Every staff member sees their own
+      // attendance page without any key.
+      { key: 'hr_view', label: 'متابعة الموظفين', hint: 'حضور الموظفين وكروتهم (الراتب والعمولات والخصومات) وسجلات الدخول والنشاط، عرض فقط' },
+      { key: 'hr_manage', label: 'إدارة الموظفين', hint: 'قبول ورفض الطلبات والخصومات وتعديلها وحذفها، تصحيح الحضور، أنظمة الدوام والإعدادات' },
       { key: 'settings_prices', label: 'الأسعار وسعر الصرف', hint: 'أسعار الشحن للعملاء وسعر صرف الدولار' },
       { key: 'settings_content', label: 'الإعلانات والمنشورات', hint: 'الإعلانات والمنشورات والنوافذ المنبثقة في تطبيق العميل' },
     ],

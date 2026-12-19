@@ -824,6 +824,8 @@ app.use('/api', popupAds);
 app.use('/api', analytics);
 // Customer follow-up calls (owner 2026-12-15)
 app.use('/api', require('./routes/followups'));
+// HR: attendance, requests, deductions, employee cards, login and activity (owner 2026-12-19)
+app.use('/api', require('./routes/hr'));
 app.use('/api', campaigns);
 app.use('/api', companyNotes);
 app.use('/api', goals);

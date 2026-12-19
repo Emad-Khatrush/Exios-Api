@@ -690,10 +690,14 @@ module.exports.login = async (req, res, next) => {
       // it cannot match someone else's account or slow the database down.
       user = await User.findOne({ username: { $regex: `^${escapeRegex(username)}$`, $options: 'i'} }).select(LOGIN_SECRETS);
     }
+    // Staff sign-ins are logged, ok or not (HR, owner 2026-12-19); customers never
+    const hrLog = require('../hr/logs');
     if (!user) {
+      await hrLog.logLogin(req, { username, ok: false, reason: 'unknown' });
       return next(new ErrorHandler(404, errorMessages.USER_NOT_FOUND));
     }
     if (user.isCanceled) {
+      await hrLog.logLogin(req, { user, username, ok: false, reason: 'canceled' });
       return next(new ErrorHandler(400, errorMessages.USER_SUBSCRIPTION_CANCLED));
     }
     if (loginType === 'client' && !user.roles.isClient) { 
@@ -705,6 +709,7 @@ module.exports.login = async (req, res, next) => {
     // Paused after too many wrong passwords: not even checked until the pause ends
     const now = Date.now();
     if (user.loginLockedUntil && user.loginLockedUntil.getTime() > now) {
+      await hrLog.logLogin(req, { user, username, ok: false, reason: 'locked' });
       return next(new ErrorHandler(429, errorMessages.ACCOUNT_LOCKED));
     }
 
@@ -719,11 +724,13 @@ module.exports.login = async (req, res, next) => {
           $set: { loginLockedUntil: new Date(now + LOGIN_LOCK_MS), failedLoginCount: 0 },
           $unset: { failedLoginSince: '' },
         });
+        await hrLog.logLogin(req, { user, username, ok: false, reason: 'locked' });
         return next(new ErrorHandler(429, errorMessages.ACCOUNT_LOCKED));
       }
       await User.updateOne({ _id: user._id }, {
         $set: { failedLoginCount: count, ...(fresh ? { failedLoginSince: new Date(now) } : {}) },
       });
+      await hrLog.logLogin(req, { user, username, ok: false, reason: 'password' });
       return next(new ErrorHandler(404, errorMessages.INVALID_CREDENTIALS));
     }
 
@@ -735,6 +742,7 @@ module.exports.login = async (req, res, next) => {
     user = await User.findById(user._id, { password: 0 });
     
     const token = await user.getSignedToken();
+    await hrLog.logLogin(req, { user, username, ok: true });
     res.status(200).json({
       success: true,
       account: user,

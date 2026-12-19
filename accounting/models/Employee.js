@@ -27,6 +27,9 @@ const Adjustment = mongoose.model('AccountingEmployeeAdjustment', new Schema({
     closedBy: { type: Schema.Types.ObjectId, ref: 'User' },
   },
   isCanceled: { type: Boolean, default: false },
+  // Where it came from when not typed in accounting (HR, owner 2026-12-19): attendance (an approved
+  // suggested deduction), manual (a deduction the HR admin entered) or overtime (a commission)
+  source: String,
   createdBy: { type: Schema.Types.ObjectId, ref: 'User' },
 }, { timestamps: true }));
 Adjustment.schema.index({ employeeId: 1, month: 1, currency: 1 });

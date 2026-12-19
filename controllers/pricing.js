@@ -10,6 +10,7 @@ const PricingConfig = require('../models/pricingConfig');
 const ShipmentPrices = require('../models/shipmentPrices');
 const ExchangeRate = require('../models/exchangeRate');
 const ErrorHandler = require('../utils/errorHandler');
+const priceNotices = require('../utils/priceNotices');
 
 const COUNTRY_LABELS = { china: 'الصين', uae: 'الإمارات', turkey: 'تركيا', usa: 'أمريكا', uk: 'بريطانيا' };
 const METHOD_LABELS = { air: 'شحن جوي', sea: 'شحن بحري' };
@@ -336,8 +337,12 @@ module.exports.saveConfig = async (req, res, next) => {
     // Shipping: how each route is shown here, its price in ShipmentPrice
     let priceUpdates = [];
     let messageUpdates = [];
+    let routesBefore = null;
     if (body.shipping) {
-      const known = new Map((await ShipmentPrices.find({}).lean()).map((p) => [routeKey(p), p]));
+      const priceRows = await ShipmentPrices.find({}).lean();
+      const known = new Map(priceRows.map((p) => [routeKey(p), p]));
+      // The prices customers saw before this save: a change is announced to them an hour later (utils/priceNotices)
+      routesBefore = (await shippingRoutes(current, priceRows)).map((r) => priceNotices.snapshot(r, current.shipping?.visible !== false));
       const before = new Map((current.shipping?.routes || []).map((r) => [r.key, r]));
       const routes = (Array.isArray(body.shipping.routes) ? body.shipping.routes : []).filter((r) => known.has(r.key));
       update.shipping = {
@@ -456,6 +461,17 @@ module.exports.saveConfig = async (req, res, next) => {
       await ShipmentPrices.updateOne({ country, shippingType }, { $set: { priceDescription: m.message } });
     }
     await PricingConfig.updateOne({ _id: current._id }, { $set: { ...update, updatedBy: req.user?._id } });
+    if (routesBefore) {
+      try {
+        const saved = await loadConfig();
+        const routesAfter = (await shippingRoutes(saved)).map((r) => priceNotices.snapshot(r, saved.shipping?.visible !== false));
+        // req.now: the tests' clock
+        await priceNotices.record(routesBefore, routesAfter, { now: req.now || new Date() });
+      } catch (error) {
+        // The prices are saved whatever happens to the notice
+        console.error('[price notices] could not record:', error.message);
+      }
+    }
     return module.exports.getConfig(req, res, next);
   } catch (error) {
     return next(error.statusCode ? error : new ErrorHandler(500, error.message));
